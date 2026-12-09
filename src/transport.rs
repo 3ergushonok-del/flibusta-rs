@@ -1,0 +1,629 @@
+//! Транспортный слой: ядро (поиск и закачка) ходит в сеть только через
+//! [`Transport`], а не напрямую через reqwest. Реальная реализация —
+//! [`HttpTransport`] поверх reqwest-клиента; тесты используют локальный
+//! HTTP или [`MockTransport`] в памяти.
+
+use std::{collections::HashMap, path::Path, pin::Pin};
+
+use async_trait::async_trait;
+use futures_util::{stream, Stream, StreamExt};
+use reqwest::Client;
+use tokio::io::AsyncWriteExt;
+
+/// Метаданные HTTP-ответа, снятые до чтения тела.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResponseMeta {
+    pub status: u16,
+    pub headers: HashMap<String, String>,
+    pub final_url: String,
+    pub content_length: Option<u64>,
+}
+
+impl ResponseMeta {
+    /// Статус как reqwest [`reqwest::StatusCode`] (500 при невалидном коде —
+    /// такое от настоящего сервера не приходит).
+    pub fn status_code(&self) -> reqwest::StatusCode {
+        reqwest::StatusCode::from_u16(self.status)
+            .unwrap_or(reqwest::StatusCode::INTERNAL_SERVER_ERROR)
+    }
+
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    pub fn is_redirection(&self) -> bool {
+        (300..400).contains(&self.status)
+    }
+
+    /// Заголовок по имени без учёта регистра; `None`, если отсутствует.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .get(&name.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    /// Все значения заголовка (сохраняет повторяющиеся `Set-Cookie`).
+    pub fn header_values(&self, name: &str) -> Vec<&str> {
+        let key = name.to_ascii_lowercase();
+        let Some(raw) = self.headers.get(&key) else {
+            return Vec::new();
+        };
+        if key == "set-cookie" {
+            raw.split('\n').collect()
+        } else {
+            vec![raw.as_str()]
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum TransportError {
+    #[error("сетевая ошибка транспорта: {0}")]
+    Network(String),
+    #[error("тело ответа превышает ограничение")]
+    TooLarge,
+}
+
+/// Текстовый ответ целиком (HTML-страницы ограничены вызывающим).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextResponse {
+    pub meta: ResponseMeta,
+    pub body: Vec<u8>,
+}
+
+impl TextResponse {
+    pub fn text_lossy(&self) -> String {
+        if is_windows_1251(&self.meta, &self.body) {
+            encoding_rs::WINDOWS_1251.decode(&self.body).0.into_owned()
+        } else {
+            String::from_utf8_lossy(&self.body).into_owned()
+        }
+    }
+}
+
+fn is_windows_1251(meta: &ResponseMeta, body: &[u8]) -> bool {
+    if body.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return false;
+    }
+    if let Some(content_type) = meta.header("content-type") {
+        if let Some(charset) = extract_charset_param(content_type, "charset") {
+            let lower = charset.to_ascii_lowercase();
+            if lower == "windows-1251" || lower == "cp1251" {
+                return true;
+            }
+            if lower == "utf-8" || lower == "utf8" {
+                return false;
+            }
+        }
+    }
+    let prefix_len = body.len().min(2048);
+    let prefix = String::from_utf8_lossy(&body[..prefix_len]).to_ascii_lowercase();
+    if let Some(charset) = extract_charset_param(&prefix, "charset") {
+        return charset == "windows-1251" || charset == "cp1251";
+    }
+    if prefix.trim_start().starts_with("<?xml") {
+        if let Some(encoding) = extract_charset_param(&prefix, "encoding") {
+            return encoding == "windows-1251" || encoding == "cp1251";
+        }
+    }
+    false
+}
+
+fn extract_charset_param<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    let lower = text.to_ascii_lowercase();
+    let mut search_from = 0;
+    while let Some(rel) = lower[search_from..].find(key) {
+        let idx = search_from + rel;
+        let boundary_ok = idx == 0
+            || !lower.as_bytes()[idx - 1].is_ascii_alphanumeric()
+                && lower.as_bytes()[idx - 1] != b'_';
+        let after_key = idx + key.len();
+        if boundary_ok {
+            let rest = text[after_key..].trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let val_part = after_eq.trim_start();
+                let value = if let Some(quoted) = val_part.strip_prefix('"') {
+                    quoted.split('"').next()
+                } else if let Some(quoted) = val_part.strip_prefix('\'') {
+                    quoted.split('\'').next()
+                } else {
+                    val_part
+                        .split(|c: char| c.is_ascii_whitespace() || matches!(c, ';' | '>' | '?'))
+                        .next()
+                };
+                if let Some(v) = value.filter(|v| !v.is_empty()) {
+                    return Some(v);
+                }
+            }
+        }
+        search_from = after_key;
+    }
+    None
+}
+
+/// Поток чанков тела ответа.
+pub type ChunkStream = Pin<Box<dyn Stream<Item = Result<Vec<u8>, TransportError>> + Send>>;
+
+/// Потоковый ответ: метаданные плюс чанки тела.
+pub struct StreamResponse {
+    pub meta: ResponseMeta,
+    pub stream: ChunkStream,
+}
+
+/// Транспорт для текстовых GET, потоковой загрузки и метаданных ответа.
+#[async_trait]
+pub trait Transport: Send + Sync {
+    /// GET целиком; тело ограничено `max_bytes`. HTTP-статус не ошибка
+    /// транспорта: его несёт [`ResponseMeta`], решает вызывающий.
+    async fn get_text(&self, url: &str, max_bytes: usize) -> Result<TextResponse, TransportError>;
+
+    /// POST формы (`application/x-www-form-urlencoded`), ответ целиком.
+    async fn post_form_text(
+        &self,
+        url: &str,
+        form: &[(String, String)],
+        max_bytes: usize,
+    ) -> Result<TextResponse, TransportError>;
+
+    /// GET потоком: метаданные сразу, тело — чанками из [`StreamResponse`].
+    async fn get_stream(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+    ) -> Result<StreamResponse, TransportError>;
+
+    /// Потоковая загрузка в файл. При `range_from = Some(n)`, n > 0,
+    /// отправляется `Range: bytes=n-`; файл дописывается только при 206,
+    /// в остальных случаях усекается и пишется заново. Метаданные ответа
+    /// возвращаются вызывающему для обработки статусов.
+    async fn download_to_file(
+        &self,
+        url: &str,
+        dest: &Path,
+        range_from: Option<u64>,
+    ) -> Result<ResponseMeta, TransportError> {
+        let headers: Vec<(String, String)> = match range_from {
+            Some(n) if n > 0 => vec![("Range".to_string(), format!("bytes={n}-"))],
+            _ => Vec::new(),
+        };
+        let mut response = self.get_stream(url, &headers).await?;
+        let meta = response.meta.clone();
+        if !meta.is_success() {
+            return Ok(meta);
+        }
+        let append = meta.status == 206 && range_from.is_some_and(|n| n > 0);
+        let max_bytes = crate::validate::MAX_DOWNLOAD_BYTES;
+        let existing_len = if append {
+            tokio::fs::metadata(dest).await.map_or(0, |m| m.len())
+        } else {
+            0
+        };
+        if let Some(cl) = meta.content_length {
+            let total = existing_len
+                .checked_add(cl)
+                .ok_or(TransportError::TooLarge)?;
+            if total > max_bytes {
+                return Err(TransportError::TooLarge);
+            }
+        }
+        if append {
+            let mut file = tokio::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(true)
+                .open(dest)
+                .await
+                .map_err(|e| TransportError::Network(e.to_string()))?;
+            let mut total = existing_len;
+            while let Some(chunk) = response.stream.next().await {
+                let chunk = chunk?;
+                total = total
+                    .checked_add(chunk.len() as u64)
+                    .ok_or(TransportError::TooLarge)?;
+                if total > max_bytes {
+                    return Err(TransportError::TooLarge);
+                }
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|e| TransportError::Network(e.to_string()))?;
+            }
+            file.flush()
+                .await
+                .map_err(|e| TransportError::Network(e.to_string()))?;
+        } else {
+            let staging = dest.with_file_name(format!(
+                "{}.staging",
+                dest.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("download")
+            ));
+            let mut file = tokio::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&staging)
+                .await
+                .map_err(|e| TransportError::Network(e.to_string()))?;
+            let mut total: u64 = 0;
+            while let Some(chunk) = response.stream.next().await {
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(e) => {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(&staging).await;
+                        return Err(e);
+                    }
+                };
+                total = match total.checked_add(chunk.len() as u64) {
+                    Some(n) if n <= max_bytes => n,
+                    _ => {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(&staging).await;
+                        return Err(TransportError::TooLarge);
+                    }
+                };
+                if let Err(e) = file.write_all(&chunk).await {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&staging).await;
+                    return Err(TransportError::Network(e.to_string()));
+                }
+            }
+            if let Err(e) = file.flush().await {
+                drop(file);
+                let _ = tokio::fs::remove_file(&staging).await;
+                return Err(TransportError::Network(e.to_string()));
+            }
+            drop(file);
+            tokio::fs::rename(&staging, dest)
+                .await
+                .map_err(|e| TransportError::Network(e.to_string()))?;
+        }
+        Ok(meta)
+    }
+}
+
+/// Реальный транспорт поверх reqwest-клиента (куки/редиректы/прокси
+/// настраивает тот, кто создал [`Client`]).
+pub struct HttpTransport {
+    client: Client,
+}
+
+impl HttpTransport {
+    pub fn new(client: Client) -> Self {
+        Self { client }
+    }
+}
+
+fn insert_header(headers: &mut HashMap<String, String>, key: String, val: String) {
+    let sep = if key == "set-cookie" { "\n" } else { ", " };
+    headers
+        .entry(key)
+        .and_modify(|existing| {
+            existing.push_str(sep);
+            existing.push_str(&val);
+        })
+        .or_insert(val);
+}
+
+fn meta_of(response: &reqwest::Response) -> ResponseMeta {
+    let mut headers = HashMap::new();
+    for (name, value) in response.headers() {
+        let key = name.as_str().to_ascii_lowercase();
+        let val = match value.to_str() {
+            Ok(s) => s.to_string(),
+            Err(_) => String::from_utf8_lossy(value.as_bytes()).into_owned(),
+        };
+        insert_header(&mut headers, key, val);
+    }
+    ResponseMeta {
+        status: response.status().as_u16(),
+        headers,
+        final_url: response.url().to_string(),
+        content_length: response.content_length(),
+    }
+}
+
+fn request_error(error: reqwest::Error) -> TransportError {
+    TransportError::Network(error.without_url().to_string())
+}
+
+async fn read_capped(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, TransportError> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(request_error)? {
+        if chunk.len() > max_bytes - body.len() {
+            return Err(TransportError::TooLarge);
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+#[async_trait]
+impl Transport for HttpTransport {
+    async fn get_text(&self, url: &str, max_bytes: usize) -> Result<TextResponse, TransportError> {
+        let response = self.client.get(url).send().await.map_err(request_error)?;
+        let meta = meta_of(&response);
+        let body = read_capped(response, max_bytes).await?;
+        Ok(TextResponse { meta, body })
+    }
+
+    async fn post_form_text(
+        &self,
+        url: &str,
+        form: &[(String, String)],
+        max_bytes: usize,
+    ) -> Result<TextResponse, TransportError> {
+        let refs: Vec<(&str, &str)> = form.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        let response = self
+            .client
+            .post(url)
+            .form(&refs)
+            .send()
+            .await
+            .map_err(request_error)?;
+        let meta = meta_of(&response);
+        let body = read_capped(response, max_bytes).await?;
+        Ok(TextResponse { meta, body })
+    }
+
+    async fn get_stream(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+    ) -> Result<StreamResponse, TransportError> {
+        let mut request = self.client.get(url);
+        for (name, value) in headers {
+            request = request.header(name.as_str(), value.as_str());
+        }
+        let response = request.send().await.map_err(request_error)?;
+        let meta = meta_of(&response);
+        let stream = stream::unfold(Some(response), |mut state| async move {
+            let response = state.as_mut()?;
+            match response.chunk().await {
+                Ok(Some(chunk)) => Some((Ok(chunk.to_vec()), state)),
+                Ok(None) => None,
+                Err(error) => Some((Err(request_error(error)), None)),
+            }
+        });
+        Ok(StreamResponse {
+            meta,
+            stream: Box::pin(stream),
+        })
+    }
+}
+
+/// In-memory транспорт для тестов: тексты по URL и файлы с поддержкой Range.
+#[derive(Debug, Default)]
+pub struct MockTransport {
+    texts: HashMap<String, (u16, Vec<u8>)>,
+    files: HashMap<String, Vec<u8>>,
+}
+
+impl MockTransport {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_text(mut self, url: &str, status: u16, body: impl Into<Vec<u8>>) -> Self {
+        self.texts.insert(url.to_string(), (status, body.into()));
+        self
+    }
+
+    pub fn with_file(mut self, url: &str, bytes: Vec<u8>) -> Self {
+        self.files.insert(url.to_string(), bytes);
+        self
+    }
+
+    fn meta(status: u16, url: &str, extra: &[(&str, &str)]) -> ResponseMeta {
+        let mut headers: HashMap<String, String> = HashMap::new();
+        for (k, v) in extra {
+            insert_header(&mut headers, k.to_ascii_lowercase(), (*v).to_string());
+        }
+        ResponseMeta {
+            status,
+            headers,
+            final_url: url.to_string(),
+            content_length: None,
+        }
+    }
+}
+
+#[async_trait]
+impl Transport for MockTransport {
+    async fn get_text(&self, url: &str, max_bytes: usize) -> Result<TextResponse, TransportError> {
+        match self.texts.get(url) {
+            Some((status, body)) => {
+                if body.len() > max_bytes {
+                    return Err(TransportError::TooLarge);
+                }
+                Ok(TextResponse {
+                    meta: Self::meta(*status, url, &[]),
+                    body: body.clone(),
+                })
+            }
+            None => Err(TransportError::Network(format!("mock: нет текста {url}"))),
+        }
+    }
+
+    async fn post_form_text(
+        &self,
+        url: &str,
+        _form: &[(String, String)],
+        max_bytes: usize,
+    ) -> Result<TextResponse, TransportError> {
+        self.get_text(url, max_bytes).await
+    }
+
+    async fn get_stream(
+        &self,
+        url: &str,
+        headers: &[(String, String)],
+    ) -> Result<StreamResponse, TransportError> {
+        let Some(bytes) = self.files.get(url) else {
+            return Err(TransportError::Network(format!("mock: нет файла {url}")));
+        };
+        let range = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("range"))
+            .and_then(|(_, value)| value.strip_prefix("bytes="))
+            .and_then(|value| value.trim_end_matches('-').parse::<usize>().ok());
+        let (status, slice, extra): (u16, &[u8], Vec<(String, String)>) = match range {
+            Some(start) if start < bytes.len() => (
+                206,
+                &bytes[start..],
+                vec![(
+                    "Content-Range".to_string(),
+                    format!("bytes {start}-{}/{}", bytes.len() - 1, bytes.len()),
+                )],
+            ),
+            Some(_) => (416, &[], Vec::new()),
+            None => (200, bytes.as_slice(), Vec::new()),
+        };
+        let extra_refs: Vec<(&str, &str)> = extra
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let meta = Self::meta(status, url, &extra_refs);
+        let chunks: Vec<Result<Vec<u8>, TransportError>> =
+            slice.chunks(4).map(|c| Ok(c.to_vec())).collect();
+        Ok(StreamResponse {
+            meta,
+            stream: Box::pin(stream::iter(chunks)),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mock_text_and_meta() {
+        let transport = MockTransport::new().with_text("http://m/x", 503, b"busy".to_vec());
+        let response = transport.get_text("http://m/x", 1024).await.unwrap();
+        assert_eq!(response.meta.status, 503);
+        assert!(!response.meta.is_success());
+        assert_eq!(response.text_lossy(), "busy");
+    }
+
+    #[tokio::test]
+    async fn download_to_file_resumes_at_206_and_truncates_at_200() {
+        let transport = MockTransport::new().with_file("http://m/book", b"0123456789".to_vec());
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("book.fb2");
+        // Частичный файл + Range → 206 и дозапись.
+        tokio::fs::write(&dest, b"0123").await.unwrap();
+        let meta = transport
+            .download_to_file("http://m/book", &dest, Some(4))
+            .await
+            .unwrap();
+        assert_eq!(meta.status, 206);
+        assert_eq!(meta.header("content-range"), Some("bytes 4-9/10"));
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), b"0123456789");
+        // Без Range → 200, файл пишется с нуля.
+        let meta = transport
+            .download_to_file("http://m/book", &dest, None)
+            .await
+            .unwrap();
+        assert_eq!(meta.status, 200);
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), b"0123456789");
+    }
+
+    #[tokio::test]
+    async fn download_to_file_does_not_truncate_on_error_status() {
+        let transport = MockTransport::new()
+            .with_text("http://m/err", 404, b"not found".to_vec())
+            .with_file("http://m/missing", b"ignored".to_vec());
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("book.fb2");
+        tokio::fs::write(&dest, b"keep me").await.unwrap();
+
+        struct ErrorStatusTransport;
+        #[async_trait]
+        impl Transport for ErrorStatusTransport {
+            async fn get_text(
+                &self,
+                _url: &str,
+                _max: usize,
+            ) -> Result<TextResponse, TransportError> {
+                unreachable!()
+            }
+            async fn post_form_text(
+                &self,
+                _url: &str,
+                _form: &[(String, String)],
+                _max: usize,
+            ) -> Result<TextResponse, TransportError> {
+                unreachable!()
+            }
+            async fn get_stream(
+                &self,
+                url: &str,
+                _headers: &[(String, String)],
+            ) -> Result<StreamResponse, TransportError> {
+                Ok(StreamResponse {
+                    meta: MockTransport::meta(500, url, &[]),
+                    stream: Box::pin(stream::iter(vec![Ok(b"server error".to_vec())])),
+                })
+            }
+        }
+
+        let meta = ErrorStatusTransport
+            .download_to_file("http://m/err", &dest, None)
+            .await
+            .unwrap();
+        assert_eq!(meta.status, 500);
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), b"keep me");
+        let _ = transport;
+    }
+
+    #[tokio::test]
+    async fn mock_get_text_enforces_max_bytes() {
+        let transport = MockTransport::new().with_text("http://m/big", 200, vec![b'a'; 100]);
+        assert!(matches!(
+            transport.get_text("http://m/big", 50).await,
+            Err(TransportError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn text_lossy_decodes_windows_1251_from_header_or_meta() {
+        let (encoded, _, _) = encoding_rs::WINDOWS_1251.encode("Привет, мир!");
+        let resp_header = TextResponse {
+            meta: MockTransport::meta(
+                200,
+                "http://m/1",
+                &[("content-type", "text/html; charset=windows-1251")],
+            ),
+            body: encoded.to_vec(),
+        };
+        assert_eq!(resp_header.text_lossy(), "Привет, мир!");
+
+        let mut html_meta = b"<meta charset=\"cp1251\"><p>".to_vec();
+        html_meta.extend_from_slice(&encoded);
+        let resp_meta = TextResponse {
+            meta: MockTransport::meta(200, "http://m/2", &[]),
+            body: html_meta,
+        };
+        assert!(resp_meta.text_lossy().contains("Привет, мир!"));
+    }
+
+    #[test]
+    fn duplicate_set_cookie_headers_are_preserved() {
+        let meta = MockTransport::meta(
+            200,
+            "http://m/login",
+            &[
+                ("Set-Cookie", "SESS1=a; Path=/"),
+                ("set-cookie", "SESS2=b; Path=/"),
+            ],
+        );
+        assert_eq!(
+            meta.header_values("set-cookie"),
+            vec!["SESS1=a; Path=/", "SESS2=b; Path=/"]
+        );
+    }
+}

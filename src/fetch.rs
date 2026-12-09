@@ -1,0 +1,1189 @@
+//! Streaming downloads, retry budgets and coordinated session renewal.
+
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU32, AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant, SystemTime},
+};
+
+use futures_util::StreamExt;
+use reqwest::{redirect, Client, StatusCode, Url};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::{
+    report::ErrorKind,
+    session::{
+        is_cloudflare_meta, jittered_delay, looks_like_cloudflare_body, looks_like_login_page,
+        parse_retry_after_value, Session, Timeouts, UA,
+    },
+    transport::{HttpTransport, ResponseMeta, StreamResponse, Transport},
+    validate::MAX_DOWNLOAD_BYTES,
+};
+
+const ATTEMPTS: u32 = 4;
+const MAX_PAGE_PREFIX: usize = 64 * 1024;
+const MAX_STATIC_REDIRECTS: usize = 10;
+
+/// Путь частичной закачки в целевой папке: `<папка>/book-<id>.part`.
+/// Имя предсказуемо по id, поэтому повторный запуск находит остаток.
+pub fn part_path_for(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("book-{id}.part"))
+}
+
+fn staging_path_for(part: &Path) -> PathBuf {
+    let name = part
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("book.part");
+    part.with_file_name(format!("{name}.staging"))
+}
+
+async fn part_len(part: &Path) -> u64 {
+    tokio::fs::metadata(part).await.map_or(0, |m| m.len())
+}
+
+async fn truncate_part(part: &Path) -> Result<(), FetchError> {
+    tokio::fs::write(part, b"").await.map_err(FetchError::Temp)
+}
+
+/// Разбор начала `Content-Range: bytes <start>-<end>/<total>` (или `*`).
+pub fn parse_content_range_start(value: &str) -> Option<u64> {
+    let (unit, rest) = value.trim().split_once(char::is_whitespace)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    rest.trim_start().split('-').next()?.trim().parse().ok()
+}
+
+fn range_headers(existing: u64) -> Vec<(String, String)> {
+    if existing > 0 {
+        vec![("Range".to_string(), format!("bytes={existing}-"))]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Контекст прогресса одной книги: строки `[i/N] id ...` в stderr,
+/// не чаще раза в секунду (первая и финальная — всегда).
+pub struct ProgressCtx {
+    index: usize,
+    total: usize,
+    id: u64,
+    last_emit: std::sync::Mutex<Option<Instant>>,
+}
+
+impl ProgressCtx {
+    pub fn new(index: usize, total: usize, id: u64) -> Self {
+        Self {
+            index,
+            total,
+            id,
+            last_emit: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn maybe_emit(&self, received: u64, total_bytes: Option<u64>) {
+        self.emit(received, total_bytes, false);
+    }
+
+    pub fn finish(&self, received: u64, total_bytes: Option<u64>) {
+        self.emit(received, total_bytes, true);
+    }
+
+    fn emit(&self, received: u64, total_bytes: Option<u64>, force: bool) {
+        let now = Instant::now();
+        {
+            let mut last = self.last_emit.lock().unwrap_or_else(|e| e.into_inner());
+            if !progress_due(*last, now, force) {
+                return;
+            }
+            *last = Some(now);
+        }
+        let line = format_progress(self.index, self.total, self.id, received, total_bytes);
+        let _ = io::Write::write_all(&mut io::stderr(), format!("{line}\n").as_bytes());
+    }
+}
+
+fn progress_due(last: Option<Instant>, now: Instant, force: bool) -> bool {
+    force || last.is_none_or(|at| now.duration_since(at) >= Duration::from_secs(1))
+}
+
+/// `[i/N] id <pct>%` по байтам; без известной длины — принятые байты.
+pub fn format_progress(
+    index: usize,
+    total: usize,
+    id: u64,
+    received: u64,
+    total_bytes: Option<u64>,
+) -> String {
+    match total_bytes.filter(|size| *size > 0) {
+        Some(size) => format!(
+            "[{index}/{total}] {id} {}%",
+            (received.saturating_mul(100) / size).min(100)
+        ),
+        None => format!("[{index}/{total}] {id} {received} байт"),
+    }
+}
+
+/// Что делать с ответом на Range-запрос: дописывать (206 с верным
+/// Content-Range) или писать заново (200 — сервер проигнорировал Range).
+#[derive(PartialEq, Eq)]
+enum RangePlan {
+    Append,
+    Fresh,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum FetchError {
+    #[error("книга не найдена (404)")]
+    NotFound,
+    #[error("сессия не авторизована")]
+    Unauthorized,
+    #[error("сервер вернул статус {0}")]
+    Status(StatusCode),
+    #[error("сервер вернул Cloudflare challenge ({0})")]
+    Cloudflare(StatusCode),
+    #[error("не удалось подтвердить сессию: {0}")]
+    Login(String),
+    #[error("сетевая ошибка: {0}")]
+    Network(String),
+    #[error("размер ответа превышает {MAX_DOWNLOAD_BYTES} байт")]
+    TooLarge,
+    #[error("ответ не является книгой (ожидался FB2 или ZIP с FB2)")]
+    InvalidBook,
+    #[error("запрещённый редирект: {0}")]
+    BlockedRedirect(String),
+    #[error("не удалось записать временный файл: {0}")]
+    Temp(#[from] io::Error),
+}
+
+impl FetchError {
+    fn retryable(&self) -> bool {
+        matches!(self, Self::Network(_))
+            || matches!(self, Self::Cloudflare(_))
+            || matches!(self, Self::Status(status) if status.is_server_error() || *status == StatusCode::TOO_MANY_REQUESTS)
+    }
+
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Self::NotFound | Self::BlockedRedirect(_) => ErrorKind::Status,
+            Self::Unauthorized | Self::Login(_) => ErrorKind::Login,
+            Self::Cloudflare(_) => ErrorKind::Cloudflare,
+            Self::Status(StatusCode::FORBIDDEN) => ErrorKind::Cloudflare,
+            Self::Status(_) => ErrorKind::Status,
+            Self::Network(_) => ErrorKind::Network,
+            Self::TooLarge | Self::InvalidBook => ErrorKind::Validation,
+            Self::Temp(_) => ErrorKind::Storage,
+        }
+    }
+}
+
+pub struct Fetcher {
+    direct: Arc<dyn Transport>,
+    proxy: Option<Result<Arc<dyn Transport>, String>>,
+}
+
+/// Параметры одной закачки: файл `.part`, режим force и прогресс-контекст.
+pub struct DownloadCtx<'a> {
+    pub part_path: &'a Path,
+    pub force: bool,
+    pub progress: Option<&'a ProgressCtx>,
+}
+
+fn static_redirect_policy() -> redirect::Policy {
+    redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_STATIC_REDIRECTS {
+            return attempt.error("too many redirects");
+        }
+        let initial = attempt.previous().first();
+        if is_allowed_redirect_target(attempt.url(), initial) {
+            attempt.follow()
+        } else {
+            attempt.error("blocked redirect to private or disallowed host")
+        }
+    })
+}
+
+impl Fetcher {
+    pub fn new(proxy: Option<&str>, timeouts: Timeouts) -> Result<Self, reqwest::Error> {
+        let client = || {
+            Client::builder()
+                .user_agent(UA)
+                .connect_timeout(timeouts.connect)
+                .read_timeout(timeouts.read)
+                .timeout(timeouts.per_book)
+                .redirect(static_redirect_policy())
+        };
+        let direct: Arc<dyn Transport> = Arc::new(HttpTransport::new(client().no_proxy().build()?));
+        let proxy = proxy.map(|proxy| {
+            let built = reqwest::Proxy::all(proxy)
+                .and_then(|proxy| client().proxy(proxy).build())
+                .map_err(|error| error.without_url().to_string());
+            built.map(|client| Arc::new(HttpTransport::new(client)) as Arc<dyn Transport>)
+        });
+        Ok(Self { direct, proxy })
+    }
+
+    /// Создаёт [`Fetcher`] поверх готовых реализаций [`Transport`] (для тестов/DI).
+    pub fn with_transport(
+        direct: Arc<dyn Transport>,
+        proxy: Option<Arc<dyn Transport>>,
+        _timeouts: Timeouts,
+    ) -> Self {
+        Self {
+            direct,
+            proxy: proxy.map(Ok),
+        }
+    }
+
+    pub async fn download_book(
+        &self,
+        session: &Session,
+        id: u64,
+        creds: &(String, String),
+        attempts: &AtomicU32,
+        ctx: &DownloadCtx<'_>,
+    ) -> Result<(PathBuf, u32), (FetchError, u32)> {
+        let part_path = ctx.part_path;
+        let force = ctx.force;
+        let progress = ctx.progress;
+        if force {
+            // --force: старый остаток не используем, качаем с нуля.
+            let _ = tokio::fs::remove_file(part_path).await;
+        }
+        // Generation, на которой уже был успешный refresh в этом вызове:
+        // вторая протухшая сессия внутри той же книги (generation сменилась
+        // ещё раз) снова имеет право на refresh, та же — нет.
+        let mut refreshed_at: Option<u32> = None;
+        let mut cloudflare_retries: u32 = 0;
+        let mut forbidden_retries: u32 = 0;
+        for attempt in 1..=ATTEMPTS {
+            attempts.fetch_add(1, Ordering::Relaxed);
+            let generation = session.generation();
+            match self
+                .attempt_download(session, id, part_path, true, progress)
+                .await
+            {
+                Ok(path) => return Ok((path, attempt)),
+                Err((FetchError::Unauthorized, _))
+                    if refreshed_at != Some(generation) && attempt < ATTEMPTS =>
+                {
+                    session
+                        .refresh(generation, creds)
+                        .await
+                        .map_err(|e| (FetchError::Login(e.to_string()), attempt))?;
+                    refreshed_at = Some(session.generation());
+                }
+                Err((FetchError::Cloudflare(_), retry_after))
+                    if cloudflare_retries < 2 && attempt < ATTEMPTS =>
+                {
+                    cloudflare_retries += 1;
+                    tokio::time::sleep(backoff_delay(
+                        attempt,
+                        retry_after,
+                        delay_entropy(id, attempt),
+                    ))
+                    .await;
+                }
+                Err((FetchError::Status(StatusCode::FORBIDDEN), retry_after))
+                    if forbidden_retries < 1 && attempt < ATTEMPTS =>
+                {
+                    forbidden_retries += 1;
+                    tokio::time::sleep(backoff_delay(
+                        attempt,
+                        retry_after,
+                        delay_entropy(id, attempt),
+                    ))
+                    .await;
+                }
+                Err((error, retry_after))
+                    if error.retryable()
+                        && !matches!(error, FetchError::Cloudflare(_))
+                        && attempt < ATTEMPTS =>
+                {
+                    tokio::time::sleep(backoff_delay(
+                        attempt,
+                        retry_after,
+                        delay_entropy(id, attempt),
+                    ))
+                    .await;
+                }
+                Err((error, _)) => return Err((error, attempt)),
+            }
+        }
+        unreachable!("download loop returns on its final attempt")
+    }
+
+    async fn attempt_download(
+        &self,
+        session: &Session,
+        id: u64,
+        part_path: &Path,
+        allow_restart: bool,
+        progress: Option<&ProgressCtx>,
+    ) -> Result<PathBuf, (FetchError, Option<Duration>)> {
+        let url = session.book_url(id);
+        let outcome = receive_with_range_retry(
+            session.transport().as_ref(),
+            url.as_str(),
+            part_path,
+            allow_restart,
+            progress,
+            true,
+            0,
+        )
+        .await;
+        match outcome {
+            Ok(_) => Ok(part_path.to_path_buf()),
+            Err(RedirectOrError::Redirect(location)) => {
+                self.fetch_static(&location, part_path, progress).await
+            }
+            Err(RedirectOrError::Error(err)) => Err(err),
+        }
+    }
+
+    async fn fetch_static(
+        &self,
+        location: &str,
+        part_path: &Path,
+        progress: Option<&ProgressCtx>,
+    ) -> Result<PathBuf, (FetchError, Option<Duration>)> {
+        let direct = receive_from(self.direct.as_ref(), location, part_path, true, progress).await;
+        let should_retry_via_proxy = matches!(
+            direct,
+            Err((
+                FetchError::Network(_)
+                    | FetchError::Status(StatusCode::FORBIDDEN)
+                    | FetchError::Cloudflare(_),
+                _
+            ))
+        );
+        if should_retry_via_proxy {
+            if let Some(proxy) = &self.proxy {
+                let proxy = proxy
+                    .as_ref()
+                    .map_err(|error| (FetchError::Network(error.clone()), None))?;
+                return receive_from(proxy.as_ref(), location, part_path, true, progress)
+                    .await
+                    .map(|_| part_path.to_path_buf());
+            }
+        }
+        direct.map(|_| part_path.to_path_buf())
+    }
+}
+
+enum RedirectOrError {
+    Redirect(String),
+    Error((FetchError, Option<Duration>)),
+}
+
+enum LocationTarget {
+    Missing,
+    Valid(String),
+    Blocked(String),
+}
+
+/// Решение по Range-ответу: 206 с Content-Range от текущего размера части —
+/// дописывать; 200 — сервер проигнорировал Range, писать заново. Прочее
+/// (206 без/с чужим Content-Range при ненулевой части) — ошибка плана.
+fn range_plan(meta: &ResponseMeta, existing: u64) -> Result<RangePlan, ()> {
+    if meta.status == 206 {
+        if existing == 0 {
+            return Err(());
+        }
+        match meta
+            .header("content-range")
+            .and_then(parse_content_range_start)
+        {
+            Some(start) if start == existing => Ok(RangePlan::Append),
+            _ => Err(()),
+        }
+    } else {
+        Ok(RangePlan::Fresh)
+    }
+}
+
+async fn receive_with_range_retry(
+    transport: &dyn Transport,
+    url: &str,
+    part_path: &Path,
+    allow_restart: bool,
+    progress: Option<&ProgressCtx>,
+    delegate_redirect: bool,
+    redirect_depth: usize,
+) -> Result<Vec<u8>, RedirectOrError> {
+    let existing = part_len(part_path).await;
+    let response = transport
+        .get_stream(url, &range_headers(existing))
+        .await
+        .map_err(|e| RedirectOrError::Error((FetchError::Network(e.to_string()), None)))?;
+    let meta = response.meta.clone();
+    if meta.is_redirection() {
+        match file_location(&meta) {
+            LocationTarget::Valid(location) => {
+                if delegate_redirect {
+                    return Err(RedirectOrError::Redirect(location));
+                }
+                if redirect_depth >= MAX_STATIC_REDIRECTS {
+                    return Err(RedirectOrError::Error((
+                        FetchError::BlockedRedirect("слишком много редиректов".into()),
+                        None,
+                    )));
+                }
+                return Box::pin(receive_with_range_retry(
+                    transport,
+                    &location,
+                    part_path,
+                    allow_restart,
+                    progress,
+                    false,
+                    redirect_depth + 1,
+                ))
+                .await;
+            }
+            LocationTarget::Blocked(reason) => {
+                return Err(RedirectOrError::Error((
+                    FetchError::BlockedRedirect(reason),
+                    None,
+                )));
+            }
+            LocationTarget::Missing => {}
+        }
+    }
+    // 416 и битый Content-Range: усекаем и повторяем без Range в этой же
+    // попытке (один раз); дальше обычная логика ретраев скажет своё слово.
+    if meta.status == 416 && existing > 0 {
+        if allow_restart {
+            truncate_part(part_path)
+                .await
+                .map_err(|e| RedirectOrError::Error((e, None)))?;
+            return Box::pin(receive_with_range_retry(
+                transport,
+                url,
+                part_path,
+                false,
+                progress,
+                delegate_redirect,
+                redirect_depth,
+            ))
+            .await;
+        }
+        return Err(RedirectOrError::Error((
+            FetchError::Status(StatusCode::RANGE_NOT_SATISFIABLE),
+            None,
+        )));
+    }
+    let append = match range_plan(&meta, existing) {
+        Ok(plan) => plan,
+        Err(()) if allow_restart && existing > 0 => {
+            truncate_part(part_path)
+                .await
+                .map_err(|e| RedirectOrError::Error((e, None)))?;
+            return Box::pin(receive_with_range_retry(
+                transport,
+                url,
+                part_path,
+                false,
+                progress,
+                delegate_redirect,
+                redirect_depth,
+            ))
+            .await;
+        }
+        Err(()) => {
+            return Err(RedirectOrError::Error((
+                FetchError::Network("сервер вернул некорректный Content-Range".into()),
+                None,
+            )))
+        }
+    };
+    match receive_to_part(response, part_path, append == RangePlan::Append, progress).await {
+        Ok((head, _total)) => Ok(head),
+        Err((FetchError::InvalidBook, _))
+            if delegate_redirect && meta.header("location").is_some() =>
+        {
+            match file_location(&meta) {
+                LocationTarget::Valid(location) => Err(RedirectOrError::Redirect(location)),
+                LocationTarget::Blocked(reason) => Err(RedirectOrError::Error((
+                    FetchError::BlockedRedirect(reason),
+                    None,
+                ))),
+                LocationTarget::Missing => {
+                    Err(RedirectOrError::Error((FetchError::InvalidBook, None)))
+                }
+            }
+        }
+        Err(err) => Err(RedirectOrError::Error(err)),
+    }
+}
+
+async fn receive_from(
+    transport: &dyn Transport,
+    url: &str,
+    part_path: &Path,
+    allow_restart: bool,
+    progress: Option<&ProgressCtx>,
+) -> Result<Vec<u8>, (FetchError, Option<Duration>)> {
+    let initial = Url::parse(url)
+        .map_err(|_| (FetchError::BlockedRedirect("некорректный URL".into()), None))?;
+    if !is_allowed_redirect_target(&initial, Some(&initial)) {
+        return Err((
+            FetchError::BlockedRedirect("запрещённый целевой URL".into()),
+            None,
+        ));
+    }
+    match receive_with_range_retry(transport, url, part_path, allow_restart, progress, false, 0)
+        .await
+    {
+        Ok(head) => Ok(head),
+        Err(RedirectOrError::Error(err)) => Err(err),
+        Err(RedirectOrError::Redirect(_)) => unreachable!(),
+    }
+}
+
+fn same_host_and_port(a: &Url, b: &Url) -> bool {
+    let host_eq = match (a.host_str(), b.host_str()) {
+        (Some(ah), Some(bh)) => ah.eq_ignore_ascii_case(bh),
+        _ => false,
+    };
+    host_eq && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn is_cgnat(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 100 && (octets[1] & 0b1100_0000) == 64
+}
+
+fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || is_cgnat(ip)
+}
+
+fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
+    let seg0 = ip.segments()[0];
+    let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || is_unique_local
+        || is_link_local
+        || ip.to_ipv4_mapped().is_some_and(is_disallowed_ipv4)
+        || ip.to_ipv4().is_some_and(is_disallowed_ipv4)
+}
+
+fn is_disallowed_host(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => is_disallowed_ipv4(v4),
+            IpAddr::V6(v6) => is_disallowed_ipv6(v6),
+        };
+    }
+    let d = host.trim_end_matches('.').to_ascii_lowercase();
+    d == "localhost" || d.ends_with(".localhost") || d == "localhost.localdomain"
+}
+
+pub(crate) fn is_allowed_redirect_target(target: &Url, base: Option<&Url>) -> bool {
+    if !matches!(target.scheme(), "http" | "https") || target.host().is_none() {
+        return false;
+    }
+    if let Some(base) = base {
+        if same_host_and_port(target, base) {
+            return true;
+        }
+    }
+    !is_disallowed_host(target)
+}
+
+fn file_location(meta: &ResponseMeta) -> LocationTarget {
+    let Some(location) = meta.header("location") else {
+        return LocationTarget::Missing;
+    };
+    let Ok(base) = Url::parse(&meta.final_url) else {
+        return LocationTarget::Blocked("некорректный базовый URL ответа".into());
+    };
+    let Ok(url) = base.join(location) else {
+        return LocationTarget::Blocked("некорректный заголовок Location".into());
+    };
+    if is_allowed_redirect_target(&url, Some(&base)) {
+        LocationTarget::Valid(url.to_string())
+    } else {
+        LocationTarget::Blocked("переход на приватный или запрещённый адрес заблокирован".into())
+    }
+}
+
+fn has_book_signature(head: &[u8]) -> bool {
+    head.starts_with(b"PK")
+        || head.starts_with(&[0xFF, 0xFE])
+        || head.starts_with(&[0xFE, 0xFF])
+        || String::from_utf8_lossy(head).contains("<FictionBook")
+}
+
+struct StagingSink {
+    staging_path: PathBuf,
+    buf: Vec<u8>,
+    file: Option<tokio::io::BufWriter<tokio::fs::File>>,
+}
+
+impl StagingSink {
+    fn new(part_path: &Path) -> Self {
+        Self {
+            staging_path: staging_path_for(part_path),
+            buf: Vec::new(),
+            file: None,
+        }
+    }
+
+    async fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), FetchError> {
+        if let Some(writer) = &mut self.file {
+            return writer.write_all(chunk).await.map_err(FetchError::Temp);
+        }
+        if self.buf.len() + chunk.len() <= MAX_PAGE_PREFIX {
+            self.buf.extend_from_slice(chunk);
+            return Ok(());
+        }
+        let mut writer = tokio::io::BufWriter::new(
+            tokio::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&self.staging_path)
+                .await
+                .map_err(FetchError::Temp)?,
+        );
+        if !self.buf.is_empty() {
+            writer
+                .write_all(&self.buf)
+                .await
+                .map_err(FetchError::Temp)?;
+            self.buf.clear();
+        }
+        writer.write_all(chunk).await.map_err(FetchError::Temp)?;
+        self.file = Some(writer);
+        Ok(())
+    }
+
+    async fn commit(mut self, part_path: &Path) -> Result<(), FetchError> {
+        if let Some(mut writer) = self.file.take() {
+            writer.flush().await.map_err(FetchError::Temp)?;
+            drop(writer);
+        } else {
+            tokio::fs::write(&self.staging_path, &self.buf)
+                .await
+                .map_err(FetchError::Temp)?;
+        }
+        tokio::fs::rename(&self.staging_path, part_path)
+            .await
+            .map_err(FetchError::Temp)
+    }
+
+    async fn discard(mut self) {
+        if let Some(writer) = self.file.take() {
+            drop(writer);
+            let _ = tokio::fs::remove_file(&self.staging_path).await;
+        }
+    }
+}
+
+/// Потоково пишет тело ответа в `.part`: при `append` дописывает, при свежей
+/// закачке буферизует/пишет в `.part.staging`, не затирая существующий `.part`
+/// до подтверждения сигнатуры книги и отсутствия заглушек CF/логина.
+async fn receive_to_part(
+    response: StreamResponse,
+    part_path: &Path,
+    append: bool,
+    progress: Option<&ProgressCtx>,
+) -> Result<(Vec<u8>, u64), (FetchError, Option<Duration>)> {
+    let status = response.meta.status_code();
+    let login_path = Url::parse(&response.meta.final_url).is_ok_and(|url| url.path() == "/p/login");
+    if status == StatusCode::UNAUTHORIZED || login_path {
+        return Err((FetchError::Unauthorized, None));
+    }
+    if !status.is_success() {
+        let after = retry_after(&response.meta);
+        let error = if status == StatusCode::NOT_FOUND {
+            FetchError::NotFound
+        } else if is_cloudflare_meta(status, &response.meta) {
+            FetchError::Cloudflare(status)
+        } else {
+            FetchError::Status(status)
+        };
+        return Err((error, after));
+    }
+    let base_len = if append { part_len(part_path).await } else { 0 };
+    let expected_total = match response.meta.content_length {
+        Some(size) => {
+            let total = base_len
+                .checked_add(size)
+                .ok_or((FetchError::TooLarge, None))?;
+            if total > MAX_DOWNLOAD_BYTES {
+                return Err((FetchError::TooLarge, None));
+            }
+            Some(total)
+        }
+        None => None,
+    };
+
+    if append {
+        receive_append(response, part_path, base_len, expected_total, progress).await
+    } else {
+        receive_fresh(response, part_path, expected_total, progress).await
+    }
+}
+
+async fn read_head_prefix(part_path: &Path) -> Vec<u8> {
+    let Ok(mut existing_file) = tokio::fs::File::open(part_path).await else {
+        return Vec::new();
+    };
+    let mut prefix = vec![0u8; MAX_PAGE_PREFIX];
+    let mut filled = 0usize;
+    while filled < prefix.len() {
+        match existing_file.read(&mut prefix[filled..]).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => filled += n,
+        }
+    }
+    prefix.truncate(filled);
+    prefix
+}
+
+async fn receive_append(
+    mut response: StreamResponse,
+    part_path: &Path,
+    base_len: u64,
+    expected_total: Option<u64>,
+    progress: Option<&ProgressCtx>,
+) -> Result<(Vec<u8>, u64), (FetchError, Option<Duration>)> {
+    let mut head = read_head_prefix(part_path).await;
+    let mut file = tokio::io::BufWriter::new(
+        tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(true)
+            .open(part_path)
+            .await
+            .map_err(|e| (FetchError::Temp(e), None))?,
+    );
+    let mut count: u64 = base_len;
+    while let Some(chunk) = response.stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                let _ = file.flush().await;
+                return Err((FetchError::Network(error.to_string()), None));
+            }
+        };
+        count = match count.checked_add(chunk.len() as u64) {
+            Some(n) if n <= MAX_DOWNLOAD_BYTES => n,
+            _ => {
+                let _ = file.flush().await;
+                return Err((FetchError::TooLarge, None));
+            }
+        };
+        if let Some(ctx) = progress {
+            ctx.maybe_emit(count, expected_total);
+        }
+        if head.len() < MAX_PAGE_PREFIX {
+            let take = chunk.len().min(MAX_PAGE_PREFIX - head.len());
+            head.extend_from_slice(&chunk[..take]);
+        }
+        if let Err(error) = file.write_all(&chunk).await {
+            return Err((FetchError::Temp(error), None));
+        }
+    }
+    file.flush()
+        .await
+        .map_err(|e| (FetchError::Temp(e), None))?;
+    if let Some(expected) = expected_total {
+        if count < expected {
+            return Err((
+                FetchError::Network(format!(
+                    "поток оборвался: получено {count} из {expected} байт"
+                )),
+                None,
+            ));
+        }
+    }
+    classify_non_book_head(&head)?;
+    Ok((head, count))
+}
+
+async fn receive_fresh(
+    mut response: StreamResponse,
+    part_path: &Path,
+    expected_total: Option<u64>,
+    progress: Option<&ProgressCtx>,
+) -> Result<(Vec<u8>, u64), (FetchError, Option<Duration>)> {
+    let mut head = Vec::new();
+    let mut sink = StagingSink::new(part_path);
+    let mut count: u64 = 0;
+    let mut cloudflare_checked = false;
+    while let Some(chunk) = response.stream.next().await {
+        let chunk = match chunk {
+            Ok(chunk) => chunk,
+            Err(error) => {
+                if has_book_signature(&head) {
+                    let _ = sink.commit(part_path).await;
+                } else {
+                    sink.discard().await;
+                }
+                return Err((FetchError::Network(error.to_string()), None));
+            }
+        };
+        count = match count.checked_add(chunk.len() as u64) {
+            Some(n) if n <= MAX_DOWNLOAD_BYTES => n,
+            _ => {
+                sink.discard().await;
+                return Err((FetchError::TooLarge, None));
+            }
+        };
+        if let Some(ctx) = progress {
+            ctx.maybe_emit(count, expected_total);
+        }
+        if head.len() < MAX_PAGE_PREFIX {
+            let take = chunk.len().min(MAX_PAGE_PREFIX - head.len());
+            head.extend_from_slice(&chunk[..take]);
+        }
+        if !cloudflare_checked && head.len() >= 4096 {
+            cloudflare_checked = true;
+            if !has_book_signature(&head) && looks_like_cloudflare_body(&head) {
+                sink.discard().await;
+                return Err((FetchError::Cloudflare(StatusCode::FORBIDDEN), None));
+            }
+        }
+        if let Err(error) = sink.write_chunk(&chunk).await {
+            sink.discard().await;
+            return Err((error, None));
+        }
+    }
+    if let Some(expected) = expected_total {
+        if count < expected {
+            if has_book_signature(&head) {
+                let _ = sink.commit(part_path).await;
+                return Err((
+                    FetchError::Network(format!(
+                        "поток оборвался: получено {count} из {expected} байт"
+                    )),
+                    None,
+                ));
+            }
+            sink.discard().await;
+            if let Err(err) = classify_non_book_head(&head) {
+                if !matches!(err.0, FetchError::InvalidBook) {
+                    return Err(err);
+                }
+            }
+            return Err((
+                FetchError::Network(format!(
+                    "поток оборвался: получено {count} из {expected} байт"
+                )),
+                None,
+            ));
+        }
+    }
+    if let Err(err) = classify_non_book_head(&head) {
+        sink.discard().await;
+        return Err(err);
+    }
+    sink.commit(part_path).await.map_err(|e| (e, None))?;
+    Ok((head, count))
+}
+
+fn classify_non_book_head(head: &[u8]) -> Result<(), (FetchError, Option<Duration>)> {
+    if has_book_signature(head) {
+        return Ok(());
+    }
+    if looks_like_cloudflare_body(head) {
+        return Err((FetchError::Cloudflare(StatusCode::FORBIDDEN), None));
+    }
+    if looks_like_login_page(head) {
+        return Err((FetchError::Unauthorized, None));
+    }
+    Err((FetchError::InvalidBook, None))
+}
+
+fn retry_after(meta: &ResponseMeta) -> Option<Duration> {
+    meta.header("retry-after").and_then(parse_retry_after_value)
+}
+
+static ENTROPY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn delay_entropy(id: u64, attempt: u32) -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let seq = ENTROPY_SEQ.fetch_add(1, Ordering::Relaxed);
+    nanos
+        ^ id.wrapping_mul(0xBF58_476D_1CE4_E5B9)
+        ^ u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        ^ seq.wrapping_mul(0x94D0_49BB_1331_11EB)
+}
+
+/// Экспоненциальный backoff против серверного `Retry-After`: максимум из двух,
+/// но с потолком 60 с (внутри [`jittered_delay`]) и джиттером ±25%.
+fn backoff_delay(attempt: u32, retry_after: Option<Duration>, entropy: u64) -> Duration {
+    let exponential = Duration::from_secs(1u64 << attempt.saturating_sub(1).min(3));
+    let base = exponential.max(retry_after.unwrap_or_default());
+    jittered_delay(base, entropy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retryable_http_failures() {
+        assert!(FetchError::Status(StatusCode::TOO_MANY_REQUESTS).retryable());
+        assert!(FetchError::Status(StatusCode::SERVICE_UNAVAILABLE).retryable());
+        assert!(FetchError::Cloudflare(StatusCode::FORBIDDEN).retryable());
+        // Обычный 403: один ограниченный повтор в download_book, не общий retryable.
+        assert!(!FetchError::Status(StatusCode::FORBIDDEN).retryable());
+        assert!(!FetchError::NotFound.retryable());
+    }
+
+    #[test]
+    fn backoff_caps_retry_after_and_kinds_are_stable() {
+        for entropy in 0..200u64 {
+            let delay = backoff_delay(1, Some(Duration::from_secs(3600)), entropy);
+            assert!(delay <= Duration::from_secs(60));
+            assert!(delay >= Duration::from_secs(45));
+        }
+        assert!(backoff_delay(1, None, 0) >= Duration::from_millis(750));
+        assert_eq!(
+            FetchError::Cloudflare(StatusCode::FORBIDDEN).kind(),
+            ErrorKind::Cloudflare
+        );
+        assert_eq!(FetchError::NotFound.kind(), ErrorKind::Status);
+        assert_eq!(FetchError::Network("x".into()).kind(), ErrorKind::Network);
+        assert_eq!(FetchError::Unauthorized.kind(), ErrorKind::Login);
+        assert_eq!(FetchError::TooLarge.kind(), ErrorKind::Validation);
+    }
+    #[test]
+    fn content_range_start_parsing() {
+        assert_eq!(parse_content_range_start("bytes 40-99/100"), Some(40));
+        assert_eq!(parse_content_range_start("bytes 0-0/1"), Some(0));
+        assert_eq!(parse_content_range_start("bytes */100"), None);
+        assert_eq!(parse_content_range_start("garbage"), None);
+        assert_eq!(
+            part_path_for(Path::new("/lib"), 42),
+            Path::new("/lib/book-42.part")
+        );
+    }
+    #[test]
+    fn progress_format_and_throttle() {
+        assert_eq!(format_progress(2, 5, 42, 50, Some(100)), "[2/5] 42 50%");
+        assert_eq!(format_progress(1, 1, 7, 150, Some(100)), "[1/1] 7 100%");
+        assert_eq!(format_progress(3, 9, 7, 123, None), "[3/9] 7 123 байт");
+        let now = Instant::now();
+        assert!(progress_due(None, now, false));
+        assert!(!progress_due(Some(now), now, false));
+        assert!(progress_due(Some(now), now + Duration::from_secs(1), false));
+        assert!(progress_due(Some(now), now, true));
+    }
+
+    #[test]
+    fn content_range_and_backoff_edge_cases() {
+        assert_eq!(parse_content_range_start("Bytes 40-99/100"), Some(40));
+        assert_eq!(parse_content_range_start("BYTES  12-99/100"), Some(12));
+        assert!(backoff_delay(0, None, 0) >= Duration::from_millis(750));
+    }
+
+    #[test]
+    fn ssrf_redirect_blocks_private_and_allows_same_host_or_public() {
+        let base = Url::parse("https://flibusta.is/b/42/download").unwrap();
+        assert!(!is_allowed_redirect_target(
+            &Url::parse("https://127.0.0.1/secret").unwrap(),
+            Some(&base)
+        ));
+        assert!(!is_allowed_redirect_target(
+            &Url::parse("http://10.0.0.1/").unwrap(),
+            Some(&base)
+        ));
+        assert!(!is_allowed_redirect_target(
+            &Url::parse("https://172.16.0.1/").unwrap(),
+            Some(&base)
+        ));
+        assert!(!is_allowed_redirect_target(
+            &Url::parse("https://192.168.1.1/").unwrap(),
+            Some(&base)
+        ));
+        assert!(!is_allowed_redirect_target(
+            &Url::parse("http://169.254.169.254/latest/meta-data").unwrap(),
+            Some(&base)
+        ));
+        assert!(!is_allowed_redirect_target(
+            &Url::parse("https://[::1]/").unwrap(),
+            Some(&base)
+        ));
+        assert!(!is_allowed_redirect_target(
+            &Url::parse("https://[fc00::1]/").unwrap(),
+            Some(&base)
+        ));
+        assert!(!is_allowed_redirect_target(
+            &Url::parse("https://[fe80::1]/").unwrap(),
+            Some(&base)
+        ));
+        assert!(!is_allowed_redirect_target(
+            &Url::parse("http://localhost/admin").unwrap(),
+            Some(&base)
+        ));
+        assert!(is_allowed_redirect_target(
+            &Url::parse("http://cdn.example.org/book.fb2").unwrap(),
+            Some(&base)
+        ));
+
+        let local_mirror = Url::parse("http://127.0.0.1:45678/b/42/download").unwrap();
+        assert!(is_allowed_redirect_target(
+            &Url::parse("http://127.0.0.1:45678/static/42.fb2").unwrap(),
+            Some(&local_mirror)
+        ));
+        assert!(!is_allowed_redirect_target(
+            &Url::parse("http://127.0.0.1:9999/other").unwrap(),
+            Some(&local_mirror)
+        ));
+    }
+
+    #[tokio::test]
+    async fn receive_to_part_preserves_valid_part_on_html_200_and_checks_overflow() {
+        use futures_util::stream;
+        use std::collections::HashMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("book-42.part");
+        let valid_prefix = b"<FictionBook>valid partial content";
+        tokio::fs::write(&part, valid_prefix).await.unwrap();
+
+        // 200 OK с >8 КБ login HTML не должен затереть существующий .part и не должен оставить HTML.
+        let mut big_login = b"<html><body>".to_vec();
+        big_login.extend(std::iter::repeat_n(b'a', 10_000));
+        big_login.extend_from_slice(b"<form><input name=\"pass\"></form></body></html>");
+        let resp = StreamResponse {
+            meta: ResponseMeta {
+                status: 200,
+                headers: HashMap::new(),
+                final_url: "https://flibusta.is/b/42/download".into(),
+                content_length: Some(big_login.len() as u64),
+            },
+            stream: Box::pin(stream::iter(
+                big_login
+                    .chunks(2048)
+                    .map(|c| Ok(c.to_vec()))
+                    .collect::<Vec<_>>(),
+            )),
+        };
+        let err = receive_to_part(resp, &part, false, None).await.unwrap_err();
+        assert!(matches!(err.0, FetchError::Unauthorized));
+        assert_eq!(tokio::fs::read(&part).await.unwrap(), valid_prefix);
+
+        // Проверка overflow при append + Content-Length = u64::MAX.
+        let overflow_resp = StreamResponse {
+            meta: ResponseMeta {
+                status: 206,
+                headers: HashMap::new(),
+                final_url: "https://flibusta.is/b/42/download".into(),
+                content_length: Some(u64::MAX),
+            },
+            stream: Box::pin(stream::empty()),
+        };
+        let err = receive_to_part(overflow_resp, &part, true, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err.0, FetchError::TooLarge));
+    }
+
+    #[tokio::test]
+    async fn receive_to_part_errors_on_truncated_content_length() {
+        use futures_util::stream;
+        use std::collections::HashMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("book-42.part");
+        let body = b"<FictionBook>short";
+        let resp = StreamResponse {
+            meta: ResponseMeta {
+                status: 200,
+                headers: HashMap::new(),
+                final_url: "https://flibusta.is/b/42/download".into(),
+                content_length: Some(1024),
+            },
+            stream: Box::pin(stream::iter(vec![Ok(body.to_vec())])),
+        };
+        let err = receive_to_part(resp, &part, false, None).await.unwrap_err();
+        assert!(matches!(err.0, FetchError::Network(_)));
+        // Валидная сигнатура книги сохранена в .part для дальнейшего Range-resume.
+        assert_eq!(tokio::fs::read(&part).await.unwrap(), body);
+    }
+
+    #[tokio::test]
+    async fn fetch_static_falls_back_to_proxy_on_cloudflare() {
+        use crate::transport::TextResponse;
+        use async_trait::async_trait;
+        use futures_util::stream;
+        use std::collections::HashMap;
+
+        struct CfDirect;
+        #[async_trait]
+        impl Transport for CfDirect {
+            async fn get_text(
+                &self,
+                _u: &str,
+                _m: usize,
+            ) -> Result<TextResponse, crate::transport::TransportError> {
+                unreachable!()
+            }
+            async fn post_form_text(
+                &self,
+                _u: &str,
+                _f: &[(String, String)],
+                _m: usize,
+            ) -> Result<TextResponse, crate::transport::TransportError> {
+                unreachable!()
+            }
+            async fn get_stream(
+                &self,
+                url: &str,
+                _h: &[(String, String)],
+            ) -> Result<StreamResponse, crate::transport::TransportError> {
+                let mut headers = HashMap::new();
+                headers.insert("cf-ray".into(), "ray-1".into());
+                Ok(StreamResponse {
+                    meta: ResponseMeta {
+                        status: 403,
+                        headers,
+                        final_url: url.into(),
+                        content_length: None,
+                    },
+                    stream: Box::pin(stream::empty()),
+                })
+            }
+        }
+
+        let book = b"<FictionBook>via-proxy</FictionBook>".to_vec();
+        let proxy = Arc::new(
+            crate::transport::MockTransport::new()
+                .with_file("https://cdn.example.org/b/1", book.clone()),
+        );
+        let fetcher = Fetcher::with_transport(Arc::new(CfDirect), Some(proxy), Timeouts::default());
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("book-1.part");
+        fetcher
+            .fetch_static("https://cdn.example.org/b/1", &part, None)
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(&part).await.unwrap(), book);
+    }
+}
