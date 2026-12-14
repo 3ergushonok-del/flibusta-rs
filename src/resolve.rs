@@ -739,26 +739,80 @@ pub fn parse_sequence_page(html: &str) -> Vec<Candidate> {
     books
 }
 
-/// Нормализует название для сравнения: без квадратных и круглых скобок, нижний регистр.
+/// Нормализует название для сравнения: без квадратных и круглых скобок, нижний
+/// регистр. Скобочные группы с номером тома/части сохраняются, чтобы
+/// «Саган (Том 1)» и «Саган (Том 2)» не считались одним изданием.
 pub fn normalize_title(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let mut depth_sq = 0i32;
-    let mut depth_par = 0i32;
+    let mut groups = Vec::new();
+    let mut group = String::new();
+    let mut stack: Vec<char> = Vec::new();
     for c in s.chars() {
         match c {
-            '[' => depth_sq += 1,
-            ']' => depth_sq = (depth_sq - 1).max(0),
-            '(' => depth_par += 1,
-            ')' => depth_par = (depth_par - 1).max(0),
-            _ if depth_sq == 0 && depth_par == 0 => out.push(c),
-            _ => {}
+            '(' | '[' => {
+                if stack.is_empty() {
+                    group.clear();
+                } else {
+                    group.push(c);
+                }
+                stack.push(c);
+            }
+            ')' | ']' => {
+                let expected = if c == ')' { '(' } else { '[' };
+                if let Some(open) = stack.pop() {
+                    if open == expected && stack.is_empty() {
+                        if is_volume_group(&group) {
+                            groups.push(group.trim().to_string());
+                        }
+                        group.clear();
+                    } else if open == expected {
+                        group.push(c);
+                    } else {
+                        stack.push(open);
+                    }
+                }
+            }
+            _ if stack.is_empty() => out.push(c),
+            _ => group.push(c),
         }
+    }
+    for group in groups {
+        if !out.is_empty() && !out.ends_with(char::is_whitespace) {
+            out.push(' ');
+        }
+        out.push_str(&group);
     }
     out.to_lowercase()
         .replace('ё', "е")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+fn is_volume_group(content: &str) -> bool {
+    let lower = content.to_lowercase().replace('ё', "е");
+    if !lower.chars().any(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    lower.split(|c: char| !c.is_alphanumeric()).any(|word| {
+        matches!(
+            word,
+            "том"
+                | "тома"
+                | "томов"
+                | "часть"
+                | "части"
+                | "книга"
+                | "книги"
+                | "кн"
+                | "выпуск"
+                | "vol"
+                | "volume"
+                | "book"
+                | "part"
+                | "tome"
+        )
+    })
 }
 
 /// Правило D10: выбирает одно издание из нескольких вариантов одной книги.
@@ -1084,6 +1138,50 @@ mod tests {
         ];
         let out = dedupe_by_title(items);
         assert_eq!(out.iter().map(|c| c.id).collect::<Vec<_>>(), [3, 2]);
+    }
+
+    #[test]
+    fn dedupe_keeps_volumes_marked_in_brackets() {
+        let items = vec![
+            Candidate {
+                id: 1,
+                title: "Саган (Том 1)".into(),
+                author: None,
+                order: None,
+            },
+            Candidate {
+                id: 2,
+                title: "Саган (Том 2)".into(),
+                author: None,
+                order: None,
+            },
+            Candidate {
+                id: 3,
+                title: "Саган (Том 1) [доп. издание]".into(),
+                author: None,
+                order: None,
+            },
+        ];
+        let out = dedupe_by_title(items);
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            out.iter().map(|c| c.id).collect::<Vec<_>>(),
+            [3, 2],
+            "тома в скобках различны, издания одного тома схлопываются"
+        );
+        let html = r#"<div id="author-books">
+            <a href="/b/1">Саган (Том 1)</a>
+            <a href="/b/2">Саган (Том 2)</a>
+        </div>"#;
+        assert_eq!(
+            parse_author_page(html)
+                .iter()
+                .map(|c| c.id)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(normalize_title("Саган (Том 1)"), "саган том 1");
+        assert_eq!(normalize_title("Путь королей [The Way]"), "путь королей");
     }
 
     #[test]

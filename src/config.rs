@@ -149,6 +149,11 @@ pub fn normalize_base_url(raw: &str) -> Result<String, ConfigError> {
             "базовый URL не должен содержать query (?) или fragment (#)".to_string(),
         ));
     }
+    if !parsed.path().trim_matches('/').is_empty() {
+        return Err(ConfigError::InvalidBaseUrl(
+            "базовый URL не должен содержать путь: зеркало ожидается в корне".to_string(),
+        ));
+    }
     let mut text = parsed.to_string();
     while text.ends_with('/') {
         text.pop();
@@ -329,6 +334,12 @@ mod tests {
         assert!(normalize_base_url("https://flibusta.is?x=1").is_err());
         assert!(normalize_base_url("https://flibusta.is#frag").is_err());
         assert!(normalize_base_url("https://flibusta.is/?").is_err());
+        assert!(normalize_base_url("https://flibusta.is/flibusta").is_err());
+        assert!(normalize_base_url("http://127.0.0.1:8080/mirror/").is_err());
+        assert_eq!(
+            normalize_base_url("http://127.0.0.1:8080///").unwrap(),
+            "http://127.0.0.1:8080"
+        );
     }
 
     #[test]

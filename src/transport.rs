@@ -10,6 +10,47 @@ use futures_util::{stream, Stream, StreamExt};
 use reqwest::Client;
 use tokio::io::AsyncWriteExt;
 
+/// Разбор `Content-Range: bytes <start>-<end>/<total|*>`.
+pub(crate) fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
+    let (unit, rest) = value.trim().split_once(char::is_whitespace)?;
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let (range, total) = rest.trim().split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start: u64 = start.trim().parse().ok()?;
+    let end: u64 = end.trim().parse().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = if total.trim() == "*" {
+        None
+    } else {
+        Some(total.trim().parse::<u64>().ok()?)
+    };
+    if let Some(size) = total {
+        if end >= size || start >= size {
+            return None;
+        }
+    }
+    Some((start, end, total))
+}
+
+async fn truncate_to_len(path: &Path, len: u64) {
+    if let Ok(file) = tokio::fs::OpenOptions::new().write(true).open(path).await {
+        let _ = file.set_len(len).await;
+    }
+}
+
+fn staging_path_for_dest(dest: &Path) -> std::path::PathBuf {
+    let mut staging_name = dest
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("download"));
+    staging_name.push(".staging");
+    dest.with_file_name(staging_name)
+}
+
 /// Метаданные HTTP-ответа, снятые до чтения тела.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResponseMeta {
@@ -182,8 +223,9 @@ pub trait Transport: Send + Sync {
         dest: &Path,
         range_from: Option<u64>,
     ) -> Result<ResponseMeta, TransportError> {
-        let headers: Vec<(String, String)> = match range_from {
-            Some(n) if n > 0 => vec![("Range".to_string(), format!("bytes={n}-"))],
+        let requested_from = range_from.filter(|n| *n > 0);
+        let headers: Vec<(String, String)> = match requested_from {
+            Some(n) => vec![("Range".to_string(), format!("bytes={n}-"))],
             _ => Vec::new(),
         };
         let mut response = self.get_stream(url, &headers).await?;
@@ -191,52 +233,98 @@ pub trait Transport: Send + Sync {
         if !meta.is_success() {
             return Ok(meta);
         }
-        let append = meta.status == 206 && range_from.is_some_and(|n| n > 0);
         let max_bytes = crate::validate::MAX_DOWNLOAD_BYTES;
-        let existing_len = if append {
-            tokio::fs::metadata(dest).await.map_or(0, |m| m.len())
-        } else {
-            0
-        };
-        if let Some(cl) = meta.content_length {
-            let total = existing_len
-                .checked_add(cl)
-                .ok_or(TransportError::TooLarge)?;
-            if total > max_bytes {
-                return Err(TransportError::TooLarge);
+        let (append, expected_range_len) = match (meta.status, requested_from) {
+            (206, Some(from)) => {
+                let Some((start, end, total)) =
+                    meta.header("content-range").and_then(parse_content_range)
+                else {
+                    return Err(TransportError::Network(
+                        "сервер вернул некорректный Content-Range".into(),
+                    ));
+                };
+                if start != from {
+                    return Err(TransportError::Network(
+                        "Content-Range не соответствует запрошенному смещению".into(),
+                    ));
+                }
+                if total.is_some_and(|size| size > max_bytes) {
+                    return Err(TransportError::TooLarge);
+                }
+                (true, Some(end - start + 1))
             }
-        }
+            _ => (false, None),
+        };
         if append {
-            let mut file = tokio::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .append(true)
-                .open(dest)
-                .await
-                .map_err(|e| TransportError::Network(e.to_string()))?;
-            let mut total = existing_len;
-            while let Some(chunk) = response.stream.next().await {
-                let chunk = chunk?;
-                total = total
-                    .checked_add(chunk.len() as u64)
+            let existing_len = tokio::fs::metadata(dest).await.map_or(0, |m| m.len());
+            let from = requested_from.unwrap_or(0);
+            if existing_len != from {
+                return Err(TransportError::Network(
+                    "длина файла не совпадает с запрошенным Range".into(),
+                ));
+            }
+            if let Some(cl) = meta.content_length {
+                let total = existing_len
+                    .checked_add(cl)
                     .ok_or(TransportError::TooLarge)?;
                 if total > max_bytes {
                     return Err(TransportError::TooLarge);
                 }
-                file.write_all(&chunk)
+            }
+            let append_result: Result<u64, TransportError> = async {
+                let mut file = tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .append(true)
+                    .open(dest)
                     .await
                     .map_err(|e| TransportError::Network(e.to_string()))?;
+                let mut received: u64 = 0;
+                while let Some(chunk) = response.stream.next().await {
+                    let chunk = chunk?;
+                    let total = existing_len
+                        .checked_add(received)
+                        .and_then(|n| n.checked_add(chunk.len() as u64))
+                        .ok_or(TransportError::TooLarge)?;
+                    if total > max_bytes {
+                        return Err(TransportError::TooLarge);
+                    }
+                    file.write_all(&chunk)
+                        .await
+                        .map_err(|e| TransportError::Network(e.to_string()))?;
+                    received += chunk.len() as u64;
+                }
+                file.flush()
+                    .await
+                    .map_err(|e| TransportError::Network(e.to_string()))?;
+                Ok(received)
             }
-            file.flush()
-                .await
-                .map_err(|e| TransportError::Network(e.to_string()))?;
+            .await;
+            let received = match append_result {
+                Ok(received) => received,
+                Err(error) => {
+                    truncate_to_len(dest, existing_len).await;
+                    return Err(error);
+                }
+            };
+            if let Some(expected) = expected_range_len {
+                if received != expected {
+                    truncate_to_len(dest, existing_len).await;
+                    return Err(TransportError::Network(format!(
+                        "получено {received} байт вместо {expected} по Content-Range"
+                    )));
+                }
+            }
+            if let Some(cl) = meta.content_length {
+                if received != cl {
+                    truncate_to_len(dest, existing_len).await;
+                    return Err(TransportError::Network(format!(
+                        "поток оборвался: получено {received} из {cl} байт"
+                    )));
+                }
+            }
         } else {
-            let staging = dest.with_file_name(format!(
-                "{}.staging",
-                dest.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("download")
-            ));
+            let staging = staging_path_for_dest(dest);
             let mut file = tokio::fs::OpenOptions::new()
                 .create(true)
                 .write(true)
@@ -245,35 +333,40 @@ pub trait Transport: Send + Sync {
                 .await
                 .map_err(|e| TransportError::Network(e.to_string()))?;
             let mut total: u64 = 0;
-            while let Some(chunk) = response.stream.next().await {
-                let chunk = match chunk {
-                    Ok(chunk) => chunk,
-                    Err(e) => {
-                        drop(file);
-                        let _ = tokio::fs::remove_file(&staging).await;
-                        return Err(e);
-                    }
-                };
-                total = match total.checked_add(chunk.len() as u64) {
-                    Some(n) if n <= max_bytes => n,
-                    _ => {
-                        drop(file);
-                        let _ = tokio::fs::remove_file(&staging).await;
-                        return Err(TransportError::TooLarge);
-                    }
-                };
-                if let Err(e) = file.write_all(&chunk).await {
+            let fresh_result: Result<u64, TransportError> = async {
+                while let Some(chunk) = response.stream.next().await {
+                    let chunk = chunk?;
+                    total = match total.checked_add(chunk.len() as u64) {
+                        Some(n) if n <= max_bytes => n,
+                        _ => return Err(TransportError::TooLarge),
+                    };
+                    file.write_all(&chunk)
+                        .await
+                        .map_err(|e| TransportError::Network(e.to_string()))?;
+                }
+                file.flush()
+                    .await
+                    .map_err(|e| TransportError::Network(e.to_string()))?;
+                Ok(total)
+            }
+            .await;
+            let total = match fresh_result {
+                Ok(total) => total,
+                Err(error) => {
                     drop(file);
                     let _ = tokio::fs::remove_file(&staging).await;
-                    return Err(TransportError::Network(e.to_string()));
+                    return Err(error);
+                }
+            };
+            drop(file);
+            if let Some(expected) = meta.content_length {
+                if total < expected {
+                    let _ = tokio::fs::remove_file(&staging).await;
+                    return Err(TransportError::Network(format!(
+                        "поток оборвался: получено {total} из {expected} байт"
+                    )));
                 }
             }
-            if let Err(e) = file.flush().await {
-                drop(file);
-                let _ = tokio::fs::remove_file(&staging).await;
-                return Err(TransportError::Network(e.to_string()));
-            }
-            drop(file);
             tokio::fs::rename(&staging, dest)
                 .await
                 .map_err(|e| TransportError::Network(e.to_string()))?;
@@ -500,6 +593,53 @@ impl Transport for MockTransport {
 mod tests {
     use super::*;
 
+    fn stream_response(
+        status: u16,
+        headers: &[(&str, &str)],
+        content_length: Option<u64>,
+        body: &[u8],
+        url: &str,
+    ) -> StreamResponse {
+        let mut meta = MockTransport::meta(status, url, headers);
+        meta.content_length = content_length;
+        let chunks: Vec<Result<Vec<u8>, TransportError>> = if body.is_empty() {
+            Vec::new()
+        } else {
+            vec![Ok(body.to_vec())]
+        };
+        StreamResponse {
+            meta,
+            stream: Box::pin(stream::iter(chunks)),
+        }
+    }
+
+    struct FnTransport<F>(F);
+
+    #[async_trait::async_trait]
+    impl<F> Transport for FnTransport<F>
+    where
+        F: Fn(&str, &[(String, String)]) -> Result<StreamResponse, TransportError> + Send + Sync,
+    {
+        async fn get_text(&self, _url: &str, _max: usize) -> Result<TextResponse, TransportError> {
+            unreachable!()
+        }
+        async fn post_form_text(
+            &self,
+            _url: &str,
+            _form: &[(String, String)],
+            _max: usize,
+        ) -> Result<TextResponse, TransportError> {
+            unreachable!()
+        }
+        async fn get_stream(
+            &self,
+            url: &str,
+            headers: &[(String, String)],
+        ) -> Result<StreamResponse, TransportError> {
+            (self.0)(url, headers)
+        }
+    }
+
     #[tokio::test]
     async fn mock_text_and_meta() {
         let transport = MockTransport::new().with_text("http://m/x", 503, b"busy".to_vec());
@@ -625,5 +765,91 @@ mod tests {
             meta.header_values("set-cookie"),
             vec!["SESS1=a; Path=/", "SESS2=b; Path=/"]
         );
+    }
+
+    #[test]
+    fn parses_content_range_bounds() {
+        assert_eq!(parse_content_range("bytes 4-9/10"), Some((4, 9, Some(10))));
+        assert_eq!(parse_content_range("bytes 0-0/*"), Some((0, 0, None)));
+        assert_eq!(parse_content_range("bytes 0-10/10"), None);
+        assert_eq!(parse_content_range("bytes */10"), None);
+        assert_eq!(parse_content_range("items 0-1/2"), None);
+    }
+
+    #[tokio::test]
+    async fn download_to_file_rejects_mismatched_content_range() {
+        let transport = FnTransport(|url: &str, _headers: &[(String, String)]| {
+            Ok(stream_response(
+                206,
+                &[("Content-Range", "bytes 0-3/10")],
+                Some(4),
+                b"xxxx",
+                url,
+            ))
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("book.fb2");
+        tokio::fs::write(&dest, b"0123").await.unwrap();
+        let err = transport
+            .download_to_file("http://m/book", &dest, Some(4))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TransportError::Network(_)));
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), b"0123");
+    }
+
+    #[tokio::test]
+    async fn download_to_file_rejects_truncated_fresh_and_append_bodies() {
+        let fresh_transport = FnTransport(|url: &str, _headers: &[(String, String)]| {
+            Ok(stream_response(200, &[], Some(10), b"0123", url))
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("book.fb2");
+        tokio::fs::write(&dest, b"keep").await.unwrap();
+        let err = fresh_transport
+            .download_to_file("http://m/book", &dest, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TransportError::Network(_)));
+        assert_eq!(tokio::fs::read(&dest).await.unwrap(), b"keep");
+        assert!(!staging_path_for_dest(&dest).exists());
+
+        let append_transport = FnTransport(|url: &str, _headers: &[(String, String)]| {
+            Ok(stream_response(
+                206,
+                &[("Content-Range", "bytes 4-9/10")],
+                None,
+                b"45",
+                url,
+            ))
+        });
+        let err = append_transport
+            .download_to_file("http://m/book", &dest, Some(4))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TransportError::Network(_)));
+        assert_eq!(
+            tokio::fs::read(&dest).await.unwrap(),
+            b"keep",
+            "недополученный 206 откатывает дописанные байты"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_path_keeps_non_utf8_destination_name() {
+        use std::os::unix::ffi::OsStringExt;
+        let name = std::ffi::OsString::from_vec(vec![b'b', 0xff, b'.', b'f', b'b', b'2']);
+        let dest = std::path::PathBuf::from("/tmp").join(name);
+        let staging = staging_path_for_dest(&dest);
+        assert_ne!(
+            staging.file_name().unwrap(),
+            std::ffi::OsStr::new("download.staging")
+        );
+        assert!(staging
+            .file_name()
+            .unwrap()
+            .as_encoded_bytes()
+            .ends_with(b".staging"));
     }
 }

@@ -1286,3 +1286,276 @@ async fn empty_env_base_url_does_not_override_explicit_base_in_run_with() {
     let saved = dir.path().join("Test — Same title [flibusta-42].fb2");
     assert!(std::fs::read_to_string(&saved).unwrap().contains("Book 42"));
 }
+
+fn bomless_utf16_fb2(title: &str, little_endian: bool) -> Vec<u8> {
+    let xml = format!(
+        "<FictionBook><description><title-info><book-title>{title}</book-title></title-info></description><body><p>ok</p></body></FictionBook>"
+    );
+    xml.encode_utf16()
+        .flat_map(|unit| {
+            if little_endian {
+                unit.to_le_bytes()
+            } else {
+                unit.to_be_bytes()
+            }
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn bomless_utf16_books_download_and_pass_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let cred = credentials(dir.path());
+    let little = bomless_utf16_fb2("UTF16LE", true);
+    let big = bomless_utf16_fb2("UTF16BE", false);
+    let transport = MockTransport::new()
+        .with_text(
+            "http://mock.local/p/login",
+            200,
+            b"<a href=\"/user/logout\">out</a>".to_vec(),
+        )
+        .with_file("http://mock.local/b/42/download", little.clone())
+        .with_file("http://mock.local/b/43/download", big.clone());
+    let cli = Cli::parse_from([
+        "flibusta-rs",
+        "--library",
+        dir.path().to_str().unwrap(),
+        "--cred",
+        cred.to_str().unwrap(),
+        "--report",
+        "json",
+        "42",
+        "43",
+    ]);
+    let mut out = Vec::new();
+    let code = run_with_transport(
+        cli,
+        "http://mock.local",
+        Some(Arc::new(transport)),
+        &mut out,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 0, "{}", String::from_utf8_lossy(&out));
+    let value: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(value["summary"]["ok"], 2);
+    for (index, expected) in [(0usize, little), (1usize, big)] {
+        let path = PathBuf::from(value["books"][index]["path"].as_str().unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+        crate::validate::check_book_file(&path).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn download_rejects_empty_body_consistently_with_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let cred = credentials(dir.path());
+    let empty_body = b"<FictionBook><description><title-info><book-title>Empty</book-title></title-info></description><body/></FictionBook>".to_vec();
+    let transport = MockTransport::new()
+        .with_text(
+            "http://mock.local/p/login",
+            200,
+            b"<a href=\"/user/logout\">out</a>".to_vec(),
+        )
+        .with_file("http://mock.local/b/42/download", empty_body);
+    let cli = Cli::parse_from([
+        "flibusta-rs",
+        "--library",
+        dir.path().to_str().unwrap(),
+        "--cred",
+        cred.to_str().unwrap(),
+        "--report",
+        "json",
+        "42",
+    ]);
+    let mut out = Vec::new();
+    let code = run_with_transport(
+        cli,
+        "http://mock.local",
+        Some(Arc::new(transport)),
+        &mut out,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 1, "{}", String::from_utf8_lossy(&out));
+    let value: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(value["books"][0]["status"], "failed");
+    assert_eq!(value["books"][0]["error_kind"], "validation");
+    assert!(part_files(dir.path()).is_empty());
+    assert!(!std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .any(|entry| entry.path().extension().is_some_and(|ext| ext == "fb2")));
+}
+
+#[tokio::test]
+async fn invalid_200_preserves_existing_part_progress() {
+    let mirror = Mirror::start(Login::InvalidBook).await;
+    let dir = tempfile::tempdir().unwrap();
+    let full = sample_fb2("42");
+    let prefix = &full.as_bytes()[..full.len() / 2];
+    let part = dir.path().join("book-42.part");
+    std::fs::write(&part, prefix).unwrap();
+    let (code, report) = invoke(&mirror.base, dir.path(), &credentials(dir.path()), &["42"]).await;
+    assert_eq!(code, 1, "{report}");
+    assert_eq!(report["books"][0]["status"], "failed");
+    assert_eq!(report["books"][0]["error_kind"], "validation");
+    assert_eq!(
+        std::fs::read(&part).unwrap(),
+        prefix,
+        "валидный .part не должен удаляться из-за временного невалидного 200"
+    );
+    assert!(!dir.path().join("book-42.part.staging").exists());
+}
+
+#[tokio::test]
+async fn range_416_reuses_complete_part_without_second_download() {
+    let mirror = Mirror::start(Login::Range416).await;
+    let dir = tempfile::tempdir().unwrap();
+    let full = sample_fb2("42");
+    std::fs::write(dir.path().join("book-42.part"), &full).unwrap();
+    let (code, report) = invoke(&mirror.base, dir.path(), &credentials(dir.path()), &["42"]).await;
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["books"][0]["status"], "ok");
+    assert_eq!(
+        mirror.downloads(),
+        1,
+        "416 на полном .part, повторная загрузка не нужна"
+    );
+    assert!(part_files(dir.path()).is_empty());
+    let saved = dir.path().join("Test — Same title [flibusta-42].fb2");
+    assert_eq!(std::fs::read_to_string(&saved).unwrap(), full);
+    crate::validate::check_book_file(&saved).unwrap();
+}
+
+#[tokio::test]
+async fn corrupt_existing_book_is_redownloaded_not_reported_exists() {
+    let mirror = Mirror::start(Login::Accepted).await;
+    let dir = tempfile::tempdir().unwrap();
+    let bad = dir.path().join("Bad — Book [flibusta-42].fb2");
+    std::fs::write(&bad, b"not a book at all").unwrap();
+    let (code, report) = invoke(&mirror.base, dir.path(), &credentials(dir.path()), &["42"]).await;
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["books"][0]["status"], "ok");
+    assert_eq!(mirror.downloads(), 1);
+    assert_eq!(
+        PathBuf::from(report["books"][0]["path"].as_str().unwrap()),
+        bad
+    );
+    assert!(std::fs::read_to_string(&bad).unwrap().contains("Book 42"));
+    crate::validate::check_book_file(&bad).unwrap();
+}
+
+#[tokio::test]
+async fn from_report_noop_with_only_ok_returns_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("prev.json");
+    std::fs::write(
+        &report,
+        r#"{"books":[{"id":42,"status":"ok"}],"query_errors":[],"summary":{"total":1,"ok":1}}"#,
+    )
+    .unwrap();
+    let (code, text) = invoke_text(
+        "invalid mirror URL",
+        dir.path(),
+        &dir.path().join("missing.cred"),
+        &["--from-report", report.to_str().unwrap()],
+    )
+    .await;
+    assert_eq!(code, 0, "{text}");
+    let value: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["summary"]["total"], 0);
+    assert_eq!(value["summary"]["failed"], 0);
+
+    let (code, text) = invoke_text(
+        "invalid mirror URL",
+        dir.path(),
+        &dir.path().join("missing.cred"),
+        &["--dry-run", "--from-report", report.to_str().unwrap()],
+    )
+    .await;
+    assert_eq!(code, 0, "{text}");
+    let value: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["mode"], "plan");
+    assert_eq!(value["total"], 0);
+}
+
+#[tokio::test]
+async fn from_report_jsonl_check_downloads_missing_and_invalid() {
+    let mirror = Mirror::start(Login::Accepted).await;
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("check.jsonl");
+    std::fs::write(
+        &report,
+        "{\"id\":43,\"status\":\"missing\"}\n{\"id\":44,\"status\":\"invalid\",\"path\":\"/x\",\"error\":\"bad\"}\n{\"mode\":\"check\",\"total\":2,\"present\":0,\"missing\":1,\"invalid\":1}\n",
+    )
+    .unwrap();
+    let (code, text) = invoke_text(
+        &mirror.base,
+        dir.path(),
+        &credentials(dir.path()),
+        &["--from-report", report.to_str().unwrap()],
+    )
+    .await;
+    assert_eq!(code, 0, "{text}");
+    let value: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(value["summary"]["ok"], 2);
+    assert_eq!(mirror.downloads(), 2);
+}
+
+#[tokio::test]
+async fn concurrent_runs_same_id_serialize_without_corrupting_part() {
+    let mirror = Mirror::start(Login::Accepted).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cred = credentials(dir.path());
+    let (first, second) = tokio::join!(
+        invoke(&mirror.base, dir.path(), &cred, &["42"]),
+        invoke(&mirror.base, dir.path(), &cred, &["42"]),
+    );
+    assert_eq!(first.0, 0, "{}", first.1);
+    assert_eq!(second.0, 0, "{}", second.1);
+    assert_eq!(
+        mirror.downloads(),
+        1,
+        "второй запуск должен увидеть сохранённую книгу под блокировкой"
+    );
+    let saved = dir.path().join("Test — Same title [flibusta-42].fb2");
+    crate::validate::check_book_file(&saved).unwrap();
+    assert!(part_files(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn session_without_proxy_ignores_env_http_proxy() {
+    if std::env::var_os("FLIBUSTA_TEST_ISOLATED_ENV").is_none() {
+        let exe = std::env::current_exe().expect("current_exe");
+        let output = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("tests::session_without_proxy_ignores_env_http_proxy")
+            .arg("--nocapture")
+            .env("FLIBUSTA_TEST_ISOLATED_ENV", "1")
+            .env_remove("FLIBUSTA_PROXY")
+            .env_remove("FLIBUSTA_BASE_URL")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .env_remove("ALL_PROXY")
+            .env_remove("all_proxy")
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("http_proxy", "http://127.0.0.1:1")
+            .output()
+            .expect("spawn isolated env test");
+        assert!(
+            output.status.success(),
+            "isolated test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        return;
+    }
+    let mirror = Mirror::start(Login::Accepted).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (code, report) = invoke(&mirror.base, dir.path(), &credentials(dir.path()), &["42"]).await;
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["summary"]["ok"], 1);
+}

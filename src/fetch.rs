@@ -22,7 +22,7 @@ use crate::{
         parse_retry_after_value, Session, Timeouts, UA,
     },
     transport::{HttpTransport, ResponseMeta, StreamResponse, Transport},
-    validate::MAX_DOWNLOAD_BYTES,
+    validate::{self, MAX_DOWNLOAD_BYTES},
 };
 
 const ATTEMPTS: u32 = 4;
@@ -36,19 +36,120 @@ pub fn part_path_for(dir: &Path, id: u64) -> PathBuf {
 }
 
 fn staging_path_for(part: &Path) -> PathBuf {
-    let name = part
+    with_suffix(part, ".staging")
+}
+
+fn part_meta_path(part: &Path) -> PathBuf {
+    with_suffix(part, ".meta")
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path
         .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("book.part");
-    part.with_file_name(format!("{name}.staging"))
+        .map(|name| name.to_os_string())
+        .unwrap_or_else(|| "book.part".into());
+    name.push(suffix);
+    path.with_file_name(name)
 }
 
 async fn part_len(part: &Path) -> u64 {
     tokio::fs::metadata(part).await.map_or(0, |m| m.len())
 }
 
-async fn truncate_part(part: &Path) -> Result<(), FetchError> {
-    tokio::fs::write(part, b"").await.map_err(FetchError::Temp)
+/// Удаляет `.part`, его staging и sidecar с валидаторами.
+pub async fn remove_download_artifacts(part: &Path) {
+    let _ = tokio::fs::remove_file(part).await;
+    let _ = tokio::fs::remove_file(staging_path_for(part)).await;
+    let _ = tokio::fs::remove_file(part_meta_path(part)).await;
+}
+
+pub fn remove_download_artifacts_sync(part: &Path) {
+    let _ = std::fs::remove_file(part);
+    let _ = std::fs::remove_file(staging_path_for(part));
+    let _ = std::fs::remove_file(part_meta_path(part));
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PartValidators {
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+impl PartValidators {
+    fn from_meta(meta: &ResponseMeta) -> Self {
+        let header = |name: &str| {
+            meta.header(name)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+        };
+        Self {
+            etag: header("etag"),
+            last_modified: header("last-modified"),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.etag.is_none() && self.last_modified.is_none()
+    }
+
+    /// Сильный ETag предпочтительнее Last-Modified (RFC 9110 If-Range).
+    fn if_range(&self) -> Option<&str> {
+        self.etag
+            .as_deref()
+            .filter(|etag| !etag.starts_with("W/"))
+            .or(self.last_modified.as_deref())
+    }
+
+    fn conflicts_with(&self, meta: &ResponseMeta) -> bool {
+        let response = Self::from_meta(meta);
+        let differs = |stored: &Option<String>, got: &Option<String>| matches!((stored, got), (Some(a), Some(b)) if a != b);
+        differs(&self.etag, &response.etag) || differs(&self.last_modified, &response.last_modified)
+    }
+}
+
+async fn load_validators(part: &Path) -> Option<PartValidators> {
+    let bytes = tokio::fs::read(part_meta_path(part)).await.ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+async fn write_validators(part: &Path, validators: &PartValidators) {
+    let path = part_meta_path(part);
+    if validators.is_empty() {
+        let _ = tokio::fs::remove_file(path).await;
+    } else if let Ok(bytes) = serde_json::to_vec(validators) {
+        let _ = tokio::fs::write(path, bytes).await;
+    }
+}
+
+async fn record_validators_replace(part: &Path, meta: &ResponseMeta) {
+    write_validators(part, &PartValidators::from_meta(meta)).await;
+}
+
+async fn record_validators_merge(part: &Path, meta: &ResponseMeta) {
+    let response = PartValidators::from_meta(meta);
+    if response.is_empty() {
+        return;
+    }
+    let mut validators = load_validators(part).await.unwrap_or_default();
+    if response.etag.is_some() {
+        validators.etag = response.etag;
+    }
+    if response.last_modified.is_some() {
+        validators.last_modified = response.last_modified;
+    }
+    write_validators(part, &validators).await;
+}
+
+async fn part_is_valid_book(part: &Path) -> bool {
+    let part = part.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        std::fs::File::open(part)
+            .ok()
+            .is_some_and(|file| validate::extract_book(file).is_ok())
+    })
+    .await
+    .unwrap_or(false)
 }
 
 /// Разбор начала `Content-Range: bytes <start>-<end>/<total>` (или `*`).
@@ -254,7 +355,7 @@ impl Fetcher {
         let progress = ctx.progress;
         if force {
             // --force: старый остаток не используем, качаем с нуля.
-            let _ = tokio::fs::remove_file(part_path).await;
+            remove_download_artifacts(part_path).await;
         }
         // Generation, на которой уже был успешный refresh в этом вызове:
         // вторая протухшая сессия внутри той же книги (generation сменилась
@@ -336,12 +437,14 @@ impl Fetcher {
             progress,
             true,
             0,
+            false,
         )
         .await;
         match outcome {
             Ok(_) => Ok(part_path.to_path_buf()),
             Err(RedirectOrError::Redirect(location)) => {
-                self.fetch_static(&location, part_path, progress).await
+                self.fetch_static(&location, part_path, progress, Some(&url))
+                    .await
             }
             Err(RedirectOrError::Error(err)) => Err(err),
         }
@@ -352,8 +455,17 @@ impl Fetcher {
         location: &str,
         part_path: &Path,
         progress: Option<&ProgressCtx>,
+        base: Option<&Url>,
     ) -> Result<PathBuf, (FetchError, Option<Duration>)> {
-        let direct = receive_from(self.direct.as_ref(), location, part_path, true, progress).await;
+        let direct = receive_from(
+            self.direct.as_ref(),
+            location,
+            part_path,
+            true,
+            progress,
+            base,
+        )
+        .await;
         let should_retry_via_proxy = matches!(
             direct,
             Err((
@@ -368,7 +480,7 @@ impl Fetcher {
                 let proxy = proxy
                     .as_ref()
                     .map_err(|error| (FetchError::Network(error.clone()), None))?;
-                return receive_from(proxy.as_ref(), location, part_path, true, progress)
+                return receive_from(proxy.as_ref(), location, part_path, true, progress, base)
                     .await
                     .map(|_| part_path.to_path_buf());
             }
@@ -377,6 +489,7 @@ impl Fetcher {
     }
 }
 
+#[derive(Debug)]
 enum RedirectOrError {
     Redirect(String),
     Error((FetchError, Option<Duration>)),
@@ -398,9 +511,9 @@ fn range_plan(meta: &ResponseMeta, existing: u64) -> Result<RangePlan, ()> {
         }
         match meta
             .header("content-range")
-            .and_then(parse_content_range_start)
+            .and_then(crate::transport::parse_content_range)
         {
-            Some(start) if start == existing => Ok(RangePlan::Append),
+            Some((start, _, _)) if start == existing => Ok(RangePlan::Append),
             _ => Err(()),
         }
     } else {
@@ -408,6 +521,7 @@ fn range_plan(meta: &ResponseMeta, existing: u64) -> Result<RangePlan, ()> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn receive_with_range_retry(
     transport: &dyn Transport,
     url: &str,
@@ -416,10 +530,29 @@ async fn receive_with_range_retry(
     progress: Option<&ProgressCtx>,
     delegate_redirect: bool,
     redirect_depth: usize,
+    ignore_existing: bool,
 ) -> Result<Vec<u8>, RedirectOrError> {
-    let existing = part_len(part_path).await;
+    let existing = if ignore_existing {
+        0
+    } else {
+        part_len(part_path).await
+    };
+    let stored_validators = if existing > 0 {
+        load_validators(part_path).await
+    } else {
+        None
+    };
+    let mut headers = range_headers(existing);
+    if existing > 0 {
+        if let Some(validator) = stored_validators
+            .as_ref()
+            .and_then(PartValidators::if_range)
+        {
+            headers.push(("If-Range".to_string(), validator.to_string()));
+        }
+    }
     let response = transport
-        .get_stream(url, &range_headers(existing))
+        .get_stream(url, &headers)
         .await
         .map_err(|e| RedirectOrError::Error((FetchError::Network(e.to_string()), None)))?;
     let meta = response.meta.clone();
@@ -443,6 +576,7 @@ async fn receive_with_range_retry(
                     progress,
                     false,
                     redirect_depth + 1,
+                    ignore_existing,
                 ))
                 .await;
             }
@@ -455,13 +589,15 @@ async fn receive_with_range_retry(
             LocationTarget::Missing => {}
         }
     }
-    // 416 и битый Content-Range: усекаем и повторяем без Range в этой же
-    // попытке (один раз); дальше обычная логика ретраев скажет своё слово.
+    // 416: если .part уже является полной валидной книгой, сохраняем его без
+    // повторной загрузки. Иначе повторяем свежий GET без Range, не затирая
+    // старый .part до подтверждения нового тела (staging-путь).
     if meta.status == 416 && existing > 0 {
         if allow_restart {
-            truncate_part(part_path)
-                .await
-                .map_err(|e| RedirectOrError::Error((e, None)))?;
+            if part_is_valid_book(part_path).await {
+                let head = read_head_prefix(part_path).await;
+                return Ok(head);
+            }
             return Box::pin(receive_with_range_retry(
                 transport,
                 url,
@@ -470,6 +606,7 @@ async fn receive_with_range_retry(
                 progress,
                 delegate_redirect,
                 redirect_depth,
+                true,
             ))
             .await;
         }
@@ -479,11 +616,27 @@ async fn receive_with_range_retry(
         )));
     }
     let append = match range_plan(&meta, existing) {
-        Ok(plan) => plan,
+        Ok(RangePlan::Append) => {
+            if stored_validators
+                .as_ref()
+                .is_some_and(|validators| validators.conflicts_with(&meta))
+            {
+                return Box::pin(receive_with_range_retry(
+                    transport,
+                    url,
+                    part_path,
+                    false,
+                    progress,
+                    delegate_redirect,
+                    redirect_depth,
+                    true,
+                ))
+                .await;
+            }
+            RangePlan::Append
+        }
+        Ok(RangePlan::Fresh) => RangePlan::Fresh,
         Err(()) if allow_restart && existing > 0 => {
-            truncate_part(part_path)
-                .await
-                .map_err(|e| RedirectOrError::Error((e, None)))?;
             return Box::pin(receive_with_range_retry(
                 transport,
                 url,
@@ -492,6 +645,7 @@ async fn receive_with_range_retry(
                 progress,
                 delegate_redirect,
                 redirect_depth,
+                true,
             ))
             .await;
         }
@@ -528,17 +682,27 @@ async fn receive_from(
     part_path: &Path,
     allow_restart: bool,
     progress: Option<&ProgressCtx>,
+    base: Option<&Url>,
 ) -> Result<Vec<u8>, (FetchError, Option<Duration>)> {
     let initial = Url::parse(url)
         .map_err(|_| (FetchError::BlockedRedirect("некорректный URL".into()), None))?;
-    if !is_allowed_redirect_target(&initial, Some(&initial)) {
+    if !is_allowed_redirect_target(&initial, base) {
         return Err((
             FetchError::BlockedRedirect("запрещённый целевой URL".into()),
             None,
         ));
     }
-    match receive_with_range_retry(transport, url, part_path, allow_restart, progress, false, 0)
-        .await
+    match receive_with_range_retry(
+        transport,
+        url,
+        part_path,
+        allow_restart,
+        progress,
+        false,
+        0,
+        false,
+    )
+    .await
     {
         Ok(head) => Ok(head),
         Err(RedirectOrError::Error(err)) => Err(err),
@@ -582,7 +746,18 @@ fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
         || ip.to_ipv4().is_some_and(is_disallowed_ipv4)
 }
 
-fn is_disallowed_host(url: &Url) -> bool {
+fn resolve_host_ips(host: &str, port: u16) -> Vec<IpAddr> {
+    use std::net::ToSocketAddrs;
+    (host, port)
+        .to_socket_addrs()
+        .map(|addrs| addrs.map(|addr| addr.ip()).collect())
+        .unwrap_or_default()
+}
+
+fn is_disallowed_host_with<F>(url: &Url, resolve: F) -> bool
+where
+    F: Fn(&str, u16) -> Vec<IpAddr>,
+{
     let Some(host) = url.host_str() else {
         return true;
     };
@@ -594,10 +769,27 @@ fn is_disallowed_host(url: &Url) -> bool {
         };
     }
     let d = host.trim_end_matches('.').to_ascii_lowercase();
-    d == "localhost" || d.ends_with(".localhost") || d == "localhost.localdomain"
+    if d == "localhost" || d.ends_with(".localhost") || d == "localhost.localdomain" {
+        return true;
+    }
+    // Доменное имя резолвится в IP: блокируем loopback/private/link-local и т.п.
+    // Ошибка резолюции не блокирует (соединение всё равно не состоится), но
+    // DNS-имя с приватной A/AAAA-записью больше не обходит фильтр.
+    let port = url.port_or_known_default().unwrap_or(80);
+    resolve(&d, port).into_iter().any(|ip| match ip {
+        IpAddr::V4(v4) => is_disallowed_ipv4(v4),
+        IpAddr::V6(v6) => is_disallowed_ipv6(v6),
+    })
 }
 
 pub(crate) fn is_allowed_redirect_target(target: &Url, base: Option<&Url>) -> bool {
+    is_allowed_redirect_target_with(target, base, resolve_host_ips)
+}
+
+fn is_allowed_redirect_target_with<F>(target: &Url, base: Option<&Url>, resolve: F) -> bool
+where
+    F: Fn(&str, u16) -> Vec<IpAddr>,
+{
     if !matches!(target.scheme(), "http" | "https") || target.host().is_none() {
         return false;
     }
@@ -606,7 +798,7 @@ pub(crate) fn is_allowed_redirect_target(target: &Url, base: Option<&Url>) -> bo
             return true;
         }
     }
-    !is_disallowed_host(target)
+    !is_disallowed_host_with(target, resolve)
 }
 
 fn file_location(meta: &ResponseMeta) -> LocationTarget {
@@ -630,6 +822,8 @@ fn has_book_signature(head: &[u8]) -> bool {
     head.starts_with(b"PK")
         || head.starts_with(&[0xFF, 0xFE])
         || head.starts_with(&[0xFE, 0xFF])
+        || head.starts_with(&[b'<', 0])
+        || head.starts_with(&[0, b'<'])
         || String::from_utf8_lossy(head).contains("<FictionBook")
 }
 
@@ -637,6 +831,7 @@ struct StagingSink {
     staging_path: PathBuf,
     buf: Vec<u8>,
     file: Option<tokio::io::BufWriter<tokio::fs::File>>,
+    staging_created: bool,
 }
 
 impl StagingSink {
@@ -645,6 +840,7 @@ impl StagingSink {
             staging_path: staging_path_for(part_path),
             buf: Vec::new(),
             file: None,
+            staging_created: false,
         }
     }
 
@@ -665,6 +861,7 @@ impl StagingSink {
                 .await
                 .map_err(FetchError::Temp)?,
         );
+        self.staging_created = true;
         if !self.buf.is_empty() {
             writer
                 .write_all(&self.buf)
@@ -682,19 +879,35 @@ impl StagingSink {
             writer.flush().await.map_err(FetchError::Temp)?;
             drop(writer);
         } else {
+            self.staging_created = true;
             tokio::fs::write(&self.staging_path, &self.buf)
                 .await
                 .map_err(FetchError::Temp)?;
         }
         tokio::fs::rename(&self.staging_path, part_path)
             .await
-            .map_err(FetchError::Temp)
+            .map_err(FetchError::Temp)?;
+        self.staging_created = false;
+        Ok(())
     }
 
     async fn discard(mut self) {
         if let Some(writer) = self.file.take() {
             drop(writer);
+        }
+        if self.staging_created {
+            self.staging_created = false;
             let _ = tokio::fs::remove_file(&self.staging_path).await;
+        }
+    }
+}
+
+impl Drop for StagingSink {
+    fn drop(&mut self) {
+        let _ = self.file.take();
+        if self.staging_created {
+            self.staging_created = false;
+            let _ = std::fs::remove_file(&self.staging_path);
         }
     }
 }
@@ -725,7 +938,8 @@ async fn receive_to_part(
         return Err((error, after));
     }
     let base_len = if append { part_len(part_path).await } else { 0 };
-    let expected_total = match response.meta.content_length {
+    let meta = response.meta.clone();
+    let expected_total = match meta.content_length {
         Some(size) => {
             let total = base_len
                 .checked_add(size)
@@ -735,13 +949,25 @@ async fn receive_to_part(
             }
             Some(total)
         }
+        None if append => meta
+            .header("content-range")
+            .and_then(crate::transport::parse_content_range)
+            .and_then(|(_, _, total)| total),
         None => None,
     };
 
     if append {
-        receive_append(response, part_path, base_len, expected_total, progress).await
+        receive_append(
+            response,
+            part_path,
+            base_len,
+            expected_total,
+            progress,
+            &meta,
+        )
+        .await
     } else {
-        receive_fresh(response, part_path, expected_total, progress).await
+        receive_fresh(response, part_path, expected_total, progress, &meta).await
     }
 }
 
@@ -767,6 +993,7 @@ async fn receive_append(
     base_len: u64,
     expected_total: Option<u64>,
     progress: Option<&ProgressCtx>,
+    meta: &ResponseMeta,
 ) -> Result<(Vec<u8>, u64), (FetchError, Option<Duration>)> {
     let mut head = read_head_prefix(part_path).await;
     let mut file = tokio::io::BufWriter::new(
@@ -819,7 +1046,18 @@ async fn receive_append(
         }
     }
     classify_non_book_head(&head)?;
+    record_validators_merge(part_path, meta).await;
     Ok((head, count))
+}
+
+async fn commit_fresh(
+    sink: StagingSink,
+    part_path: &Path,
+    meta: &ResponseMeta,
+) -> Result<(), FetchError> {
+    sink.commit(part_path).await?;
+    record_validators_replace(part_path, meta).await;
+    Ok(())
 }
 
 async fn receive_fresh(
@@ -827,6 +1065,7 @@ async fn receive_fresh(
     part_path: &Path,
     expected_total: Option<u64>,
     progress: Option<&ProgressCtx>,
+    meta: &ResponseMeta,
 ) -> Result<(Vec<u8>, u64), (FetchError, Option<Duration>)> {
     let mut head = Vec::new();
     let mut sink = StagingSink::new(part_path);
@@ -837,7 +1076,7 @@ async fn receive_fresh(
             Ok(chunk) => chunk,
             Err(error) => {
                 if has_book_signature(&head) {
-                    let _ = sink.commit(part_path).await;
+                    let _ = commit_fresh(sink, part_path, meta).await;
                 } else {
                     sink.discard().await;
                 }
@@ -873,7 +1112,7 @@ async fn receive_fresh(
     if let Some(expected) = expected_total {
         if count < expected {
             if has_book_signature(&head) {
-                let _ = sink.commit(part_path).await;
+                let _ = commit_fresh(sink, part_path, meta).await;
                 return Err((
                     FetchError::Network(format!(
                         "поток оборвался: получено {count} из {expected} байт"
@@ -899,7 +1138,9 @@ async fn receive_fresh(
         sink.discard().await;
         return Err(err);
     }
-    sink.commit(part_path).await.map_err(|e| (e, None))?;
+    commit_fresh(sink, part_path, meta)
+        .await
+        .map_err(|e| (e, None))?;
     Ok((head, count))
 }
 
@@ -944,6 +1185,76 @@ fn backoff_delay(attempt: u32, retry_after: Option<Duration>, entropy: u64) -> D
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::transport::{MockTransport, TransportError};
+
+    fn stream_response(
+        status: u16,
+        headers: &[(&str, &str)],
+        body: Vec<u8>,
+        url: &str,
+    ) -> StreamResponse {
+        use std::collections::HashMap;
+        let mut map = HashMap::new();
+        for (key, value) in headers {
+            map.insert(key.to_ascii_lowercase(), (*value).to_string());
+        }
+        let content_length = Some(body.len() as u64);
+        let chunks: Vec<Result<Vec<u8>, TransportError>> = if body.is_empty() {
+            Vec::new()
+        } else {
+            vec![Ok(body)]
+        };
+        StreamResponse {
+            meta: ResponseMeta {
+                status,
+                headers: map,
+                final_url: url.to_string(),
+                content_length,
+            },
+            stream: Box::pin(futures_util::stream::iter(chunks)),
+        }
+    }
+
+    struct FnTransport<F>(F);
+
+    #[async_trait::async_trait]
+    impl<F> Transport for FnTransport<F>
+    where
+        F: Fn(&str, &[(String, String)]) -> Result<StreamResponse, TransportError> + Send + Sync,
+    {
+        async fn get_text(
+            &self,
+            _url: &str,
+            _max_bytes: usize,
+        ) -> Result<crate::transport::TextResponse, TransportError> {
+            unreachable!()
+        }
+
+        async fn post_form_text(
+            &self,
+            _url: &str,
+            _form: &[(String, String)],
+            _max_bytes: usize,
+        ) -> Result<crate::transport::TextResponse, TransportError> {
+            unreachable!()
+        }
+
+        async fn get_stream(
+            &self,
+            url: &str,
+            headers: &[(String, String)],
+        ) -> Result<StreamResponse, TransportError> {
+            (self.0)(url, headers)
+        }
+    }
+
+    fn fb2_with_text(text: &str) -> Vec<u8> {
+        format!(
+            "<FictionBook><description><title-info><book-title>T</book-title></title-info></description><body><p>{text}</p></body></FictionBook>"
+        )
+        .into_bytes()
+    }
 
     #[test]
     fn retryable_http_failures() {
@@ -1181,9 +1492,299 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let part = dir.path().join("book-1.part");
         fetcher
-            .fetch_static("https://cdn.example.org/b/1", &part, None)
+            .fetch_static("https://cdn.example.org/b/1", &part, None, None)
             .await
             .unwrap();
         assert_eq!(tokio::fs::read(&part).await.unwrap(), book);
+    }
+
+    #[test]
+    fn ssrf_redirect_blocks_dns_names_resolving_to_private_ip() {
+        let base = Url::parse("https://flibusta.is/b/42/download").unwrap();
+        let target = Url::parse("http://nas.internal:8080/secret").unwrap();
+
+        assert!(!is_allowed_redirect_target_with(
+            &target,
+            Some(&base),
+            |host, port| {
+                assert_eq!(host, "nas.internal");
+                assert_eq!(port, 8080);
+                vec![IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))]
+            }
+        ));
+        assert!(!is_allowed_redirect_target_with(
+            &target,
+            Some(&base),
+            |_, _| vec![IpAddr::V4(Ipv4Addr::LOCALHOST)]
+        ));
+        assert!(!is_allowed_redirect_target_with(
+            &target,
+            Some(&base),
+            |_, _| vec![IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))]
+        ));
+        assert!(is_allowed_redirect_target_with(
+            &target,
+            Some(&base),
+            |_, _| vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]
+        ));
+        // Нерезолвящееся имя не блокируем: соединение всё равно не состоится.
+        assert!(is_allowed_redirect_target_with(
+            &target,
+            Some(&base),
+            |_, _| Vec::new()
+        ));
+
+        // Начальный URL с литеральным loopback без base больше не проходит
+        // тавтологическую проверку same-host.
+        assert!(!is_allowed_redirect_target(
+            &Url::parse("http://127.0.0.1/secret").unwrap(),
+            None
+        ));
+        let localhost4 = Url::parse("http://localhost4:8080/secret").unwrap();
+        assert!(!is_allowed_redirect_target_with(
+            &localhost4,
+            Some(&base),
+            |_, _| vec![IpAddr::V6(Ipv6Addr::LOCALHOST)]
+        ));
+        // На типичном Linux localhost4 есть в /etc/hosts — проверяем живой DNS.
+        if !resolve_host_ips("localhost4", 80).is_empty() {
+            assert!(!is_allowed_redirect_target(&localhost4, Some(&base)));
+        }
+    }
+
+    #[tokio::test]
+    async fn receive_from_rejects_private_initial_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("book-1.part");
+        let transport = MockTransport::new().with_file(
+            "http://127.0.0.1:9/secret",
+            b"<FictionBook><body><p>x</p></body></FictionBook>".to_vec(),
+        );
+        let err = receive_from(
+            &transport,
+            "http://127.0.0.1:9/secret",
+            &part,
+            true,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err.0, FetchError::BlockedRedirect(_)));
+        assert!(!part.exists());
+    }
+
+    #[test]
+    fn utf16_without_bom_has_book_signature() {
+        let xml = "<FictionBook><body><p>ok</p></body></FictionBook>";
+        let le: Vec<u8> = xml.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let be: Vec<u8> = xml.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        assert!(has_book_signature(&le));
+        assert!(has_book_signature(&be));
+        assert!(!has_book_signature(b"not a book"));
+    }
+
+    #[tokio::test]
+    async fn staging_sink_drop_cleans_staging_on_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("book-1.part");
+        let mut sink = StagingSink::new(&part);
+        sink.write_chunk(&vec![b'a'; MAX_PAGE_PREFIX + 1])
+            .await
+            .unwrap();
+        let staging = staging_path_for(&part);
+        assert!(staging.exists());
+        drop(sink);
+        assert!(!staging.exists());
+    }
+
+    #[tokio::test]
+    async fn range_416_reuses_valid_complete_part_without_redownload() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("book-42.part");
+        let book = fb2_with_text("ok");
+        tokio::fs::write(&part, &book).await.unwrap();
+        let expected_range = format!("bytes={}-", book.len());
+        let calls = Arc::new(AtomicU32::new(0));
+        let calls_for = Arc::clone(&calls);
+        let expected_range_for = expected_range.clone();
+        let transport = FnTransport(move |url: &str, headers: &[(String, String)]| {
+            calls_for.fetch_add(1, Ordering::SeqCst);
+            assert!(headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("range") && value == &expected_range_for
+            }));
+            Ok(stream_response(416, &[], Vec::new(), url))
+        });
+        let head = receive_with_range_retry(
+            &transport,
+            "https://mirror.example/b/42/download",
+            &part,
+            true,
+            None,
+            false,
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(!head.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(tokio::fs::read(&part).await.unwrap(), book);
+    }
+
+    #[tokio::test]
+    async fn range_416_preserves_part_when_fresh_retry_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("book-42.part");
+        let old = b"<FictionBook>partial prefix".to_vec();
+        tokio::fs::write(&part, &old).await.unwrap();
+        let calls = Arc::new(AtomicU32::new(0));
+        let calls_for = Arc::clone(&calls);
+        let transport = FnTransport(move |url: &str, headers: &[(String, String)]| {
+            calls_for.fetch_add(1, Ordering::SeqCst);
+            let has_range = headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("range"));
+            if has_range {
+                Ok(stream_response(416, &[], Vec::new(), url))
+            } else {
+                Ok(stream_response(503, &[], b"busy".to_vec(), url))
+            }
+        });
+        let err = receive_with_range_retry(
+            &transport,
+            "https://mirror.example/b/42/download",
+            &part,
+            true,
+            None,
+            false,
+            0,
+            false,
+        )
+        .await
+        .expect_err("503 должен быть ошибкой");
+        assert!(matches!(err, RedirectOrError::Error(_)));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            tokio::fs::read(&part).await.unwrap(),
+            old,
+            "старый .part не должен усекаться до успеха свежей загрузки"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_content_range_restarts_fresh_without_truncating() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("book-42.part");
+        let old = b"stale-part".to_vec();
+        tokio::fs::write(&part, &old).await.unwrap();
+        let full = fb2_with_text("fresh");
+        let full_for = full.clone();
+        let calls = Arc::new(AtomicU32::new(0));
+        let calls_for = Arc::clone(&calls);
+        let transport = FnTransport(move |url: &str, headers: &[(String, String)]| {
+            let call = calls_for.fetch_add(1, Ordering::SeqCst);
+            let has_range = headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("range"));
+            if call == 0 && has_range {
+                Ok(stream_response(
+                    206,
+                    &[("Content-Range", "bytes 0-3/100")],
+                    b"WRONG".to_vec(),
+                    url,
+                ))
+            } else {
+                assert!(!has_range, "повтор после битого Content-Range без Range");
+                Ok(stream_response(200, &[], full_for.clone(), url))
+            }
+        });
+        receive_with_range_retry(
+            &transport,
+            "https://mirror.example/b/42/download",
+            &part,
+            true,
+            None,
+            false,
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(tokio::fs::read(&part).await.unwrap(), full);
+    }
+
+    #[tokio::test]
+    async fn resume_restarts_when_validator_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("book-42.part");
+        let book_a = fb2_with_text("AAAAAAAA");
+        let book_b = fb2_with_text("BBBBBBBB");
+        assert_eq!(book_a.len(), book_b.len());
+        let half = book_b.len() / 2;
+        tokio::fs::write(&part, &book_a[..half]).await.unwrap();
+        write_validators(
+            &part,
+            &PartValidators {
+                etag: Some("\"vA\"".into()),
+                last_modified: None,
+            },
+        )
+        .await;
+
+        let book_b_for = book_b.clone();
+        let calls = Arc::new(AtomicU32::new(0));
+        let calls_for = Arc::clone(&calls);
+        let transport = FnTransport(move |url: &str, headers: &[(String, String)]| {
+            let call = calls_for.fetch_add(1, Ordering::SeqCst);
+            let has_range = headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("range"));
+            if call == 0 {
+                assert!(has_range);
+                assert!(headers.iter().any(|(name, value)| {
+                    name.eq_ignore_ascii_case("if-range") && value == "\"vA\""
+                }));
+                // Сервер игнорирует If-Range и отдаёт 206 от новой версии.
+                let total = book_b_for.len();
+                let content_range = format!("bytes {half}-{}/{total}", total - 1);
+                Ok(stream_response(
+                    206,
+                    &[
+                        ("Content-Range", content_range.as_str()),
+                        ("ETag", "\"vB\""),
+                    ],
+                    book_b_for[half..].to_vec(),
+                    url,
+                ))
+            } else {
+                assert!(!has_range);
+                Ok(stream_response(
+                    200,
+                    &[("ETag", "\"vB\"")],
+                    book_b_for.clone(),
+                    url,
+                ))
+            }
+        });
+        receive_with_range_retry(
+            &transport,
+            "https://mirror.example/b/42/download",
+            &part,
+            true,
+            None,
+            false,
+            0,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(tokio::fs::read(&part).await.unwrap(), book_b);
+        assert_eq!(
+            load_validators(&part).await.unwrap().etag.as_deref(),
+            Some("\"vB\"")
+        );
     }
 }

@@ -91,12 +91,13 @@ fn collect_query_errors(value: &Value, parsed: &mut ParsedReport) -> Result<(), 
 }
 
 fn is_summary_object(map: &serde_json::Map<String, Value>) -> bool {
-    map.get("total").is_some_and(Value::is_u64)
-        && (map.contains_key("ok")
-            || map.contains_key("exists")
-            || map.contains_key("failed")
-            || map.contains_key("unresolved_queries")
-            || map.contains_key("login_count"))
+    map.get("mode").and_then(Value::as_str) == Some("check")
+        || (map.get("total").is_some_and(Value::is_u64)
+            && (map.contains_key("ok")
+                || map.contains_key("exists")
+                || map.contains_key("failed")
+                || map.contains_key("unresolved_queries")
+                || map.contains_key("login_count")))
 }
 
 fn parse_single_json_value(value: &Value, parsed: &mut ParsedReport) -> Result<(), String> {
@@ -275,7 +276,8 @@ pub fn load_report(path: &Path) -> Result<ParsedReport, String> {
 }
 
 /// Кандидаты для докачки: сначала обновляется актуальный статус по id (поздняя
-/// запись перекрывает раннюю), затем при `!all` остаются только `failed`.
+/// запись перекрывает раннюю), затем при `!all` остаются `failed`, а также
+/// `missing`/`invalid` из отчёта `--check`.
 /// Порядок первого появления id сохраняется.
 pub fn select_for_download(parsed: &ParsedReport, all: bool) -> Vec<Candidate> {
     let mut by_id = HashMap::new();
@@ -289,7 +291,8 @@ pub fn select_for_download(parsed: &ParsedReport, all: bool) -> Vec<Candidate> {
         .into_iter()
         .filter_map(|id| {
             let book = by_id[&id];
-            (all || book.status == "failed").then(|| Candidate {
+            let needed = matches!(book.status.as_str(), "failed" | "missing" | "invalid");
+            (all || needed).then(|| Candidate {
                 id: book.id,
                 title: book.title.clone(),
                 author: book.author.clone(),
@@ -409,5 +412,20 @@ mod tests {
         .unwrap();
         let parsed_pretty = load_report(&pretty_path).unwrap();
         assert_eq!(parsed_pretty.query_errors, ["q2"]);
+    }
+
+    #[test]
+    fn parses_jsonl_check_report_and_selects_missing_or_invalid() {
+        let check = r#"{"id":42,"status":"present","path":"/a.fb2"}
+{"id":43,"status":"invalid","path":"/b.fb2","error":"bad xml"}
+{"id":44,"status":"missing"}
+{"mode":"check","total":3,"present":1,"missing":1,"invalid":1}"#;
+        let parsed = parse_report_text(check).unwrap();
+        assert_eq!(parsed.books.len(), 3);
+        assert!(parsed.query_errors.is_empty());
+        let selected = select_for_download(&parsed, false);
+        assert_eq!(selected.iter().map(|b| b.id).collect::<Vec<_>>(), [43, 44]);
+        let all = select_for_download(&parsed, true);
+        assert_eq!(all.iter().map(|b| b.id).collect::<Vec<_>>(), [42, 43, 44]);
     }
 }

@@ -99,6 +99,11 @@ fn parse_base_url(base: &str) -> Result<Url, SessionError> {
             "базовый URL должен иметь схему http/https и хост".into(),
         ));
     }
+    if !url.path().trim_matches('/').is_empty() {
+        return Err(SessionError::Client(
+            "базовый URL не должен содержать путь: зеркало ожидается в корне".into(),
+        ));
+    }
     Ok(url)
 }
 
@@ -139,6 +144,10 @@ impl Session {
             let proxy = reqwest::Proxy::all(proxy_url)
                 .map_err(|e| SessionError::Client(e.without_url().to_string()))?;
             builder = builder.proxy(proxy);
+        } else {
+            // Без явного прокси сессия не должна наследовать системные
+            // HTTP(S)_PROXY/ALL_PROXY (например, для loopback-зеркала).
+            builder = builder.no_proxy();
         }
         let client = builder
             .build()
@@ -808,6 +817,7 @@ mod tests {
     async fn rejects_cannot_be_a_base_and_cross_origin_paths() {
         use crate::transport::MockTransport;
         assert!(Session::new("data:text/plain,hello", Timeouts::default()).is_err());
+        assert!(Session::new("http://mirror/mirror", Timeouts::default()).is_err());
         assert!(Session::with_transport(
             "mailto:user@example.com",
             Timeouts::default(),

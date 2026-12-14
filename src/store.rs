@@ -164,17 +164,27 @@ fn book_id(file_name: &str) -> Option<u64> {
     (id != 0).then_some(id)
 }
 
-fn stored_books(dir: &Path) -> io::Result<impl Iterator<Item = io::Result<(u64, StoredBook)>>> {
+fn collect_stored_entries<T>(
+    entries: impl Iterator<Item = io::Result<T>>,
+    mut convert: impl FnMut(T) -> Option<io::Result<(u64, StoredBook)>>,
+) -> io::Result<Vec<(u64, StoredBook)>> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if let Some(item) = convert(entry) {
+            out.push(item?);
+        }
+    }
+    Ok(out)
+}
+
+fn stored_books(dir: &Path) -> io::Result<Vec<(u64, StoredBook)>> {
     let entries = match fs::read_dir(dir) {
-        Ok(entries) => Some(entries),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    Ok(entries.into_iter().flatten().filter_map(|entry| {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(e) => return Some(Err(e)),
-        };
+    collect_stored_entries(entries, |entry| {
         let id = book_id(entry.file_name().to_str()?)?;
         let path = entry.path();
         let meta = match fs::symlink_metadata(&path) {
@@ -189,7 +199,7 @@ fn stored_books(dir: &Path) -> io::Result<impl Iterator<Item = io::Result<(u64, 
                 bytes: meta.len(),
             },
         )))
-    }))
+    })
 }
 
 fn book_preference_cmp(a: &StoredBook, b: &StoredBook) -> std::cmp::Ordering {
@@ -207,7 +217,7 @@ fn dedup_stored_books(mut entries: Vec<(u64, StoredBook)>) -> Vec<(u64, StoredBo
 }
 
 pub fn scan(dir: &Path) -> io::Result<HashMap<u64, StoredBook>> {
-    let entries = stored_books(dir)?.collect::<io::Result<Vec<_>>>()?;
+    let entries = stored_books(dir)?;
     Ok(dedup_stored_books(entries)
         .into_iter()
         .filter(|(_, book)| book.bytes > 0)
@@ -227,7 +237,7 @@ fn collect_books(dir: &Path, out: &mut Vec<(u64, StoredBook)>, depth: usize) -> 
     if depth > 32 {
         return Ok(());
     }
-    out.extend(stored_books(dir)?.collect::<io::Result<Vec<_>>>()?);
+    out.extend(stored_books(dir)?);
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -252,8 +262,7 @@ fn collect_books(dir: &Path, out: &mut Vec<(u64, StoredBook)>, depth: usize) -> 
 /// Предпочитаемая книга с данным id в папке — непустая и первая по пути.
 fn find_existing(dir: &Path, id: u64) -> io::Result<Option<StoredBook>> {
     let mut best: Option<StoredBook> = None;
-    for entry in stored_books(dir)? {
-        let (stored_id, book) = entry?;
+    for (stored_id, book) in stored_books(dir)? {
         if stored_id != id {
             continue;
         }
@@ -405,7 +414,7 @@ fn save_inner(
     }
 
     // Проверка существования уже выполнена: создаём и синхронизируем временный файл.
-    let mut temporary = NamedTempFile::new_in(dir)?;
+    let mut temporary = temporary_file_in(dir)?;
     book.rewind()?;
     let bytes = io::copy(book, temporary.as_file_mut())?;
     temporary.as_file().sync_all()?;
@@ -419,6 +428,23 @@ fn save_inner(
     update_index(index, id, Some(stored.clone()));
     sync_dir(dir);
     Ok(WriteOutcome::Written(stored))
+}
+
+/// Временный файл для публикации книги: в отличие от `NamedTempFile::new_in`
+/// (0600), создаётся с обычными правами 0666 с учётом umask, чтобы итоговый
+/// `.fb2` был читаем другими сервисами библиотеки (OPDS/filebrowser).
+fn temporary_file_in(dir: &Path) -> io::Result<NamedTempFile> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o666))
+            .tempfile_in(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        NamedTempFile::new_in(dir)
+    }
 }
 
 #[cfg(test)]
@@ -828,5 +854,36 @@ mod tests {
             assert!(scan(dir.path()).unwrap().is_empty());
             assert!(list_books(dir.path()).unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn stored_entries_propagate_read_dir_item_errors() {
+        let entries = vec![Ok(1u32), Err(io::Error::other("readdir failed"))];
+        let result = collect_stored_entries(entries.into_iter(), |_| None);
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::Other));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_book_permissions_follow_umask_like_regular_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let control = dir.path().join("control");
+        fs::write(&control, b"x").unwrap();
+        let control_mode = fs::metadata(&control).unwrap().permissions().mode() & 0o777;
+
+        let outcome = save(
+            dir.path(),
+            42,
+            &file_name(42, "Author", "Title"),
+            &mut book(b"book"),
+            false,
+        )
+        .unwrap();
+        let WriteOutcome::Written(saved) = outcome else {
+            panic!("expected written outcome");
+        };
+        let saved_mode = fs::metadata(&saved.path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(saved_mode, control_mode);
     }
 }

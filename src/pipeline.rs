@@ -8,8 +8,10 @@ use std::{
         atomic::{AtomicU32, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
+use fs2::FileExt;
 use futures_util::{stream, StreamExt};
 use tokio::time::{self, Instant};
 
@@ -356,7 +358,11 @@ pub(crate) async fn run_with_transport(
             report::emit_line(output, &plan)?;
         }
         let code = if planned.is_empty() {
-            EXIT_CONFIG
+            if cli.from_report.is_some() && query_errors.is_empty() {
+                0
+            } else {
+                EXIT_CONFIG
+            }
         } else {
             i32::from(!query_errors.is_empty())
         };
@@ -364,7 +370,10 @@ pub(crate) async fn run_with_transport(
     }
 
     if planned.is_empty() {
-        write_summary(output, cli.report, &[], &query_errors, 0)?;
+        let summary = write_summary(output, cli.report, &[], &query_errors, 0)?;
+        if cli.from_report.is_some() && query_errors.is_empty() {
+            return Ok(summary.exit_code());
+        }
         return Ok(EXIT_CONFIG);
     }
 
@@ -379,7 +388,7 @@ pub(crate) async fn run_with_transport(
             );
         }
     };
-    let existing_map = match store::scan(&target) {
+    let mut existing_map = match store::scan(&target) {
         Ok(index) => index,
         Err(e) => {
             return fatal(
@@ -391,6 +400,26 @@ pub(crate) async fn run_with_transport(
         }
     };
 
+    // Повреждённый, но непустой файл с нужным id не должен маскироваться под
+    // status=exists: такие id исключаем из индекса и перекачиваем с --force.
+    let mut invalid_existing = HashSet::new();
+    if !cli.force {
+        for candidate in &planned {
+            let Some(book) = existing_map.get(&candidate.id).cloned() else {
+                continue;
+            };
+            let path = book.path.clone();
+            let valid =
+                tokio::task::spawn_blocking(move || validate::check_book_file(&path).is_ok())
+                    .await
+                    .unwrap_or(false);
+            if !valid {
+                existing_map.remove(&candidate.id);
+                invalid_existing.insert(candidate.id);
+            }
+        }
+    }
+    let invalid_existing = Arc::new(invalid_existing);
     let existing = Arc::new(std::sync::Mutex::new(existing_map));
     let needs_download = cli.force || {
         let guard = existing.lock().unwrap_or_else(|p| p.into_inner());
@@ -440,6 +469,7 @@ pub(crate) async fn run_with_transport(
                         .remove(&candidate.id)
                 };
                 let existing = Arc::clone(&existing);
+                let invalid_existing = Arc::clone(&invalid_existing);
                 async move {
                     if let Some(book) = known {
                         return BookReport::exists(
@@ -461,6 +491,7 @@ pub(crate) async fn run_with_transport(
                         }
                         None => unreachable!("all books have already been saved"),
                     };
+                    let force = force || invalid_existing.contains(&candidate.id);
                     download_candidate(
                         session.expect("session required for downloads"),
                         fetcher,
@@ -554,6 +585,34 @@ async fn download_candidate(
             0,
         );
     }
+    let (download_guard, waited) = match acquire_download_guard(target, id, deadline).await {
+        Ok(guard) => guard,
+        Err(error) => {
+            return BookReport::failed_with_kind(
+                id,
+                format!("не удалось заблокировать загрузку книги: {error}"),
+                ErrorKind::Storage,
+                0,
+            )
+        }
+    };
+    let _download_guard = download_guard;
+    if waited && !force {
+        if let Ok(index) = store::scan(target) {
+            if let Some(book) = index.get(&id) {
+                fetch::remove_download_artifacts(&part_path).await;
+                return BookReport::exists(id, book.path.display().to_string(), book.bytes, 0);
+            }
+        }
+    }
+    let had_part_before = if force {
+        false
+    } else {
+        tokio::fs::metadata(&part_path)
+            .await
+            .map(|meta| meta.len() > 0)
+            .unwrap_or(false)
+    };
     let (payload, attempts) = match time::timeout_at(
         deadline,
         fetcher.download_book(
@@ -572,9 +631,10 @@ async fn download_candidate(
     {
         Ok(Ok(result)) => result,
         Ok(Err((e, attempts))) => {
-            if e.kind() == ErrorKind::Validation {
-                // Фатальная для тела закачка (напр. TooLarge): остаток не нужен.
-                let _ = tokio::fs::remove_file(&part_path).await;
+            if e.kind() == ErrorKind::Validation && !had_part_before {
+                // Фатальная для тела закачка (напр. TooLarge/битый ZIP): свежий
+                // мусор не нужен. Ранее скачанный .part не трогаем.
+                fetch::remove_download_artifacts(&part_path).await;
             }
             return BookReport::failed_with_kind(id, e.to_string(), e.kind(), attempts);
         }
@@ -592,37 +652,67 @@ async fn download_candidate(
     progress_ctx.finish(downloaded, (downloaded > 0).then_some(downloaded));
 
     let target = target.to_path_buf();
-    let part_cleanup = payload.clone();
-    match time::timeout_at(
-        deadline,
-        tokio::task::spawn_blocking(move || {
-            save_candidate(target, candidate, payload, force, deadline, index)
-        }),
-    )
+    // Сохранение (валидация, SHA-256, атомарная публикация) не обрываем по
+    // сетевому дедлайну и дожидаемся blocking-задачи: иначе уже опубликованная
+    // книга могла бы сопровождаться отчётом failed/timeout или полный .part
+    // удалялся бы под работающим потоком.
+    match tokio::task::spawn_blocking(move || {
+        save_candidate(target, candidate, payload, force, index)
+    })
     .await
     {
-        Ok(Ok(Ok((store::WriteOutcome::Written(book), sha256)))) => {
+        Ok(Ok((store::WriteOutcome::Written(book), sha256))) => {
             BookReport::ok(id, book.path.display().to_string(), book.bytes, attempts)
                 .with_sha256(sha256)
         }
-        Ok(Ok(Ok((store::WriteOutcome::Exists(book), _)))) => {
+        Ok(Ok((store::WriteOutcome::Exists(book), _))) => {
             BookReport::exists(id, book.path.display().to_string(), book.bytes, attempts)
         }
-        Ok(Ok(Err((error, kind)))) => BookReport::failed_with_kind(id, error, kind, attempts),
-        Ok(Err(e)) => BookReport::failed_with_kind(
+        Ok(Err((error, kind))) => BookReport::failed_with_kind(id, error, kind, attempts),
+        Err(e) => BookReport::failed_with_kind(
             id,
             format!("задача записи завершилась с ошибкой: {e}"),
             ErrorKind::Storage,
             attempts,
         ),
-        Err(_) => {
-            let _ = tokio::fs::remove_file(&part_cleanup).await;
-            BookReport::failed_with_kind(
-                id,
-                "превышен общий таймаут книги".into(),
-                ErrorKind::Network,
-                attempts,
-            )
+    }
+}
+
+struct DownloadGuard {
+    _file: std::fs::File,
+}
+
+/// Межпроцессная блокировка на загрузку одного id: `.part`/`.part.staging`
+/// имеют предсказуемые имена, поэтому параллельные запуски на одну библиотеку
+/// должны сериализоваться, а не писать в общие файлы одновременно.
+async fn acquire_download_guard(
+    target: &Path,
+    id: u64,
+    deadline: Instant,
+) -> io::Result<(DownloadGuard, bool)> {
+    let path = target.join(format!(".flibusta-{id}.download.lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)?;
+    match file.try_lock_exclusive() {
+        Ok(()) => return Ok((DownloadGuard { _file: file }, false)),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+        Err(error) => return Err(error),
+    }
+    loop {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "не удалось дождаться блокировки загрузки книги",
+            ));
+        }
+        time::sleep(Duration::from_millis(50)).await;
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok((DownloadGuard { _file: file }, true)),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => return Err(error),
         }
     }
 }
@@ -632,7 +722,6 @@ fn save_candidate(
     candidate: Candidate,
     part_path: PathBuf,
     force: bool,
-    deadline: Instant,
     index: Arc<std::sync::Mutex<HashMap<u64, store::StoredBook>>>,
 ) -> Result<(store::WriteOutcome, Option<String>), (String, ErrorKind)> {
     let payload = std::fs::File::open(&part_path).map_err(|e| {
@@ -644,16 +733,14 @@ fn save_candidate(
     let mut book = match validate::extract_book(payload) {
         Ok(book) => book,
         Err(e) => {
-            // Фатал валидации: .part не остаётся.
-            let _ = std::fs::remove_file(&part_path);
+            // Битый FB2/ZIP удаляем; ошибку чтения (Storage) не считаем порчей
+            // и оставляем .part для повторного сохранения без перезагрузки.
+            if e.kind() == ErrorKind::Validation {
+                fetch::remove_download_artifacts_sync(&part_path);
+            }
             return Err((e.to_string(), e.kind()));
         }
     };
-    if Instant::now() >= deadline {
-        drop(book.file);
-        let _ = std::fs::remove_file(&part_path);
-        return Err(("превышен общий таймаут книги".into(), ErrorKind::Network));
-    }
     let id = candidate.id;
     let fb2_author = book.metadata.authors.join(", ");
     let author = if !fb2_author.trim().is_empty() {
@@ -689,7 +776,7 @@ fn save_candidate(
         })?;
     // Публикация состоялась (или книга уже была): .part больше не нужен.
     drop(book.file);
-    let _ = std::fs::remove_file(&part_path);
+    fetch::remove_download_artifacts_sync(&part_path);
     let written = matches!(outcome, store::WriteOutcome::Written(_));
     Ok((outcome, written.then_some(sha256)))
 }
@@ -1201,7 +1288,6 @@ mod tests {
             },
             part,
             false,
-            Instant::now() + std::time::Duration::from_secs(10),
             index,
         )
         .unwrap();
@@ -1231,5 +1317,25 @@ mod tests {
         };
         write_summary(&mut tracker, ReportFormat::Json, &[], &[], 0).unwrap();
         assert!(tracker.flushed);
+    }
+
+    #[tokio::test]
+    async fn download_guard_serializes_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let (guard, waited) = acquire_download_guard(dir.path(), 7, deadline)
+            .await
+            .unwrap();
+        assert!(!waited);
+        let dir_path = dir.path().to_path_buf();
+        let waiter = tokio::spawn(async move {
+            acquire_download_guard(&dir_path, 7, Instant::now() + Duration::from_secs(5)).await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!waiter.is_finished());
+        drop(guard);
+        let (guard2, waited2) = waiter.await.unwrap().unwrap();
+        assert!(waited2);
+        drop(guard2);
     }
 }

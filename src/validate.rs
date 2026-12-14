@@ -96,7 +96,7 @@ pub fn extract_book(mut payload: File) -> Result<Book, ValidateError> {
 /// Полный XML-прогон одного файла: кодировки + метаданные. Используется и для
 /// обычного FB2, и для каждого `.fb2` внутри ZIP (перебор при битом первом).
 fn inspect_file(file: &File) -> Result<Metadata, ValidateError> {
-    inspect_file_with_options(file, false)
+    inspect_file_with_options(file, true)
 }
 
 fn inspect_file_with_options(
@@ -496,7 +496,7 @@ mod tests {
 
     #[test]
     fn reads_complete_utf16_fb2_without_reencoding_saved_contents() {
-        let contents = "<?xml version=\"1.0\" encoding=\"UTF-16\"?><FictionBook><description><title-info><book-title>Тест</book-title></title-info></description><body/></FictionBook>";
+        let contents = "<?xml version=\"1.0\" encoding=\"UTF-16\"?><FictionBook><description><title-info><book-title>Тест</book-title></title-info></description><body><p>ok</p></body></FictionBook>";
         let mut bytes = vec![0xFF, 0xFE];
         bytes.extend(contents.encode_utf16().flat_map(u16::to_le_bytes));
         let mut book = extract_book(file(&bytes)).unwrap();
@@ -509,7 +509,7 @@ mod tests {
 
     #[test]
     fn reads_legacy_windows_1251_metadata() {
-        let contents = "<?xml version=\"1.0\" encoding='windows-1251'?><FictionBook><description><title-info><book-title>Тест</book-title></title-info></description><body/></FictionBook>";
+        let contents = "<?xml version=\"1.0\" encoding='windows-1251'?><FictionBook><description><title-info><book-title>Тест</book-title></title-info></description><body><p>ok</p></body></FictionBook>";
         let (bytes, _, _) = encoding_rs::WINDOWS_1251.encode(contents);
         let book = extract_book(file(&bytes)).unwrap();
         assert_eq!(book.metadata.title.as_deref(), Some("Тест"));
@@ -517,7 +517,10 @@ mod tests {
 
     #[test]
     fn extracts_fb2_from_zip_and_rejects_non_book_archives() {
-        let valid = zip_with("test.fb2", b"<FictionBook><body/></FictionBook>");
+        let valid = zip_with(
+            "test.fb2",
+            b"<FictionBook><body><p>ok</p></body></FictionBook>",
+        );
         assert!(extract_book(valid).is_ok());
         let invalid = zip_with("readme.txt", b"no FB2");
         assert!(matches!(
@@ -540,7 +543,7 @@ mod tests {
         file(&writer.finish().unwrap().into_inner())
     }
 
-    const GOOD_FB2: &[u8] = b"<FictionBook><description><title-info><book-title>\xd0\xa1\xd0\xb5\xd1\x80\xd0\xb8\xd1\x8f-\xd0\xba\xd0\xbd\xd0\xb8\xd0\xb3\xd0\xb0</book-title><sequence name=\"\xd0\xa6\xd0\xb8\xd0\xba\xd0\xbb\" number=\"2\"/></title-info></description><body/></FictionBook>";
+    const GOOD_FB2: &[u8] = b"<FictionBook><description><title-info><book-title>\xd0\xa1\xd0\xb5\xd1\x80\xd0\xb8\xd1\x8f-\xd0\xba\xd0\xbd\xd0\xb8\xd0\xb3\xd0\xb0</book-title><sequence name=\"\xd0\xa6\xd0\xb8\xd0\xba\xd0\xbb\" number=\"2\"/></title-info></description><body><p>ok</p></body></FictionBook>";
 
     #[test]
     fn zip_supports_stored_and_deflate_and_skips_broken_first_fb2() {
@@ -588,7 +591,7 @@ mod tests {
           </title-info>
           <src-title-info><author><first-name>Anna</first-name><last-name>Romanova</last-name></author></src-title-info>
           <document-info><author><nickname>Конвертер</nickname></author></document-info>
-        </description><body/></FictionBook>"#;
+        </description><body><p>ok</p></body></FictionBook>"#;
         let book = extract_book(file(contents.as_bytes())).unwrap();
         assert_eq!(book.metadata.authors, ["Анна Романова", "Jane Doe"]);
         assert_eq!(book.metadata.title.as_deref(), Some("Путь & свет"));
@@ -661,7 +664,7 @@ mod tests {
 
     #[test]
     fn declares_windows_1251_supports_bom_whitespace_and_case() {
-        let contents = "\r\n  <?xml version=\"1.0\" ENCODING=\"CP1251\"?><FictionBook><description><title-info><book-title>Привет</book-title></title-info></description><body/></FictionBook>";
+        let contents = "\r\n  <?xml version=\"1.0\" ENCODING=\"CP1251\"?><FictionBook><description><title-info><book-title>Привет</book-title></title-info></description><body><p>ok</p></body></FictionBook>";
         let (encoded, _, _) = encoding_rs::WINDOWS_1251.encode(contents);
         let mut with_bom = b"\xEF\xBB\xBF".to_vec();
         with_bom.extend_from_slice(&encoded);
@@ -678,7 +681,7 @@ mod tests {
             <author><first-name>Пётр</first-name><last-name>Иванов</last-name></author>
             <sequence name="   " number="1"/>
             <sequence name="Сага" number=" 3 "/>
-        </title-info></description><body/></FictionBook>"#;
+        </title-info></description><body><p>ok</p></body></FictionBook>"#;
         let book = extract_book(file(contents.as_bytes())).unwrap();
         assert_eq!(book.metadata.title.as_deref(), Some("Том 1 Том 2"));
         assert_eq!(book.metadata.authors, ["Пётр Иванов"]);
@@ -716,6 +719,11 @@ mod tests {
         )
         .unwrap();
         assert!(check_book_file(&valid).is_ok());
+        // Скачивание (extract_book) применяет то же правило: пустой body — брак.
+        assert!(matches!(
+            extract_book(file(b"<FictionBook><body>   </body></FictionBook>")),
+            Err(ValidateError::BadFb2(_))
+        ));
     }
 
     #[test]
