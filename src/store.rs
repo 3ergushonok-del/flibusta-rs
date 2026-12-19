@@ -12,18 +12,14 @@ use tempfile::NamedTempFile;
 
 /// Заменяет символы, недопустимые в именах файлов.
 pub fn sanitize(part: &str) -> String {
-    let replaced: String = part
-        .chars()
-        .map(|c| match c {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
-            c if c.is_control() => ' ',
-            _ => c,
-        })
-        .collect();
-    // схлопываем повторные пробелы, обрезаем края
-    let mut out = String::with_capacity(replaced.len());
+    let mut out = String::with_capacity(part.len());
     let mut prev_space = false;
-    for c in replaced.chars() {
+    for raw in part.chars() {
+        let c = match raw {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
+            c if c.is_control() || c.is_whitespace() => ' ',
+            _ => raw,
+        };
         if c == ' ' {
             if !prev_space && !out.is_empty() {
                 out.push(' ');
@@ -118,7 +114,12 @@ pub fn target_dir(library: &Path, dest: Option<&str>) -> io::Result<PathBuf> {
     let Some(raw) = dest else {
         return Ok(library.to_path_buf());
     };
-    if raw.trim().is_empty() || raw.contains('/') || raw.contains('\\') || raw == "." || raw == ".."
+    if raw.trim().is_empty()
+        || raw.contains('\0')
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw == "."
+        || raw == ".."
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -157,7 +158,7 @@ pub enum WriteOutcome {
 
 fn book_id(file_name: &str) -> Option<u64> {
     let (_, tail) = file_name.rsplit_once(" [flibusta-")?;
-    if !tail.to_ascii_lowercase().ends_with("].fb2") {
+    if tail.len() < 5 || !tail[tail.len() - 5..].eq_ignore_ascii_case("].fb2") {
         return None;
     }
     let id = tail[..tail.len() - 5].parse::<u64>().ok()?;
@@ -237,7 +238,6 @@ fn collect_books(dir: &Path, out: &mut Vec<(u64, StoredBook)>, depth: usize) -> 
     if depth > 32 {
         return Ok(());
     }
-    out.extend(stored_books(dir)?);
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -251,16 +251,28 @@ fn collect_books(dir: &Path, out: &mut Vec<(u64, StoredBook)>, depth: usize) -> 
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
+        if meta.file_type().is_symlink() {
             continue;
         }
-        collect_books(&path, out, depth + 1)?;
+        if meta.is_dir() {
+            collect_books(&path, out, depth + 1)?;
+        } else if meta.is_file() {
+            if let Some(id) = entry.file_name().to_str().and_then(book_id) {
+                out.push((
+                    id,
+                    StoredBook {
+                        path,
+                        bytes: meta.len(),
+                    },
+                ));
+            }
+        }
     }
     Ok(())
 }
 
 /// Предпочитаемая книга с данным id в папке — непустая и первая по пути.
-fn find_existing(dir: &Path, id: u64) -> io::Result<Option<StoredBook>> {
+pub fn find_existing(dir: &Path, id: u64) -> io::Result<Option<StoredBook>> {
     let mut best: Option<StoredBook> = None;
     for (stored_id, book) in stored_books(dir)? {
         if stored_id != id {
@@ -293,7 +305,7 @@ pub fn save(
     book: &mut File,
     force: bool,
 ) -> io::Result<WriteOutcome> {
-    save_inner(dir, id, name, book, force, None)
+    save_inner(dir, id, name, book, force, None, false).map(|(outcome, _)| outcome)
 }
 
 /// Вариант [`save`] с разделяемым индексом библиотеки (scan один раз на пакет):
@@ -308,7 +320,19 @@ pub fn save_indexed(
     force: bool,
     index: &std::sync::Mutex<HashMap<u64, StoredBook>>,
 ) -> io::Result<WriteOutcome> {
-    save_inner(dir, id, name, book, force, Some(index))
+    save_inner(dir, id, name, book, force, Some(index), false).map(|(outcome, _)| outcome)
+}
+
+/// Как [`save_indexed`], но дополнительно вычисляет SHA-256 за тот же проход `io::copy`.
+pub fn save_indexed_with_sha256(
+    dir: &Path,
+    id: u64,
+    name: &str,
+    book: &mut File,
+    force: bool,
+    index: &std::sync::Mutex<HashMap<u64, StoredBook>>,
+) -> io::Result<(WriteOutcome, Option<String>)> {
+    save_inner(dir, id, name, book, force, Some(index), true)
 }
 
 fn validate_file_name(name: &str) -> io::Result<()> {
@@ -349,6 +373,37 @@ fn update_index(
     }
 }
 
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Option<sha2::Sha256>,
+}
+
+impl<W: io::Write> io::Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        use sha2::Digest;
+        let written = self.inner.write(buf)?;
+        if let Some(hasher) = &mut self.hasher {
+            hasher.update(&buf[..written]);
+        }
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn format_sha256_hex(hasher: sha2::Sha256) -> String {
+    use sha2::Digest;
+    use std::fmt::Write;
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 fn save_inner(
     dir: &Path,
     id: u64,
@@ -356,7 +411,8 @@ fn save_inner(
     book: &mut File,
     force: bool,
     index: Option<&std::sync::Mutex<HashMap<u64, StoredBook>>>,
-) -> io::Result<WriteOutcome> {
+    compute_sha256: bool,
+) -> io::Result<(WriteOutcome, Option<String>)> {
     validate_file_name(name)?;
     fs::create_dir_all(dir)?;
 
@@ -389,7 +445,7 @@ fn save_inner(
                         update_index(Some(index), id, Some(existing.clone()));
                     }
                     if !force && existing.bytes > 0 {
-                        return Ok(WriteOutcome::Exists(existing));
+                        return Ok((WriteOutcome::Exists(existing), None));
                     }
                     dest = existing.path;
                     replace = true;
@@ -406,7 +462,7 @@ fn save_inner(
         if let Some(existing) = find_existing(dir, id)? {
             if !force && existing.bytes > 0 {
                 update_index(index, id, Some(existing.clone()));
-                return Ok(WriteOutcome::Exists(existing));
+                return Ok((WriteOutcome::Exists(existing), None));
             }
             dest = existing.path;
             replace = true;
@@ -416,7 +472,12 @@ fn save_inner(
     // Проверка существования уже выполнена: создаём и синхронизируем временный файл.
     let mut temporary = temporary_file_in(dir)?;
     book.rewind()?;
-    let bytes = io::copy(book, temporary.as_file_mut())?;
+    let mut writer = HashingWriter {
+        inner: temporary.as_file_mut(),
+        hasher: compute_sha256.then(<sha2::Sha256 as sha2::Digest>::new),
+    };
+    let bytes = io::copy(book, &mut writer)?;
+    let sha256 = writer.hasher.take().map(format_sha256_hex);
     temporary.as_file().sync_all()?;
 
     if replace {
@@ -427,7 +488,7 @@ fn save_inner(
     let stored = StoredBook { path: dest, bytes };
     update_index(index, id, Some(stored.clone()));
     sync_dir(dir);
-    Ok(WriteOutcome::Written(stored))
+    Ok((WriteOutcome::Written(stored), sha256))
 }
 
 /// Временный файл для публикации книги: в отличие от `NamedTempFile::new_in`

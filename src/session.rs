@@ -99,6 +99,11 @@ fn parse_base_url(base: &str) -> Result<Url, SessionError> {
             "базовый URL должен иметь схему http/https и хост".into(),
         ));
     }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(SessionError::Client(
+            "базовый URL не должен содержать логин или пароль".into(),
+        ));
+    }
     if !url.path().trim_matches('/').is_empty() {
         return Err(SessionError::Client(
             "базовый URL не должен содержать путь: зеркало ожидается в корне".into(),
@@ -413,7 +418,11 @@ impl Session {
                 }
             }
             let cloudflare = is_cloudflare_meta(status, meta);
-            if cloudflare || status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+            if cloudflare
+                || status == StatusCode::TOO_MANY_REQUESTS
+                || status.is_server_error()
+                || (status == StatusCode::FORBIDDEN && transient_retries == 0)
+            {
                 if transient_retries < 2 {
                     transient_retries += 1;
                     tokio::time::sleep(search_delay(transient_retries - 1, retry_after)).await;
@@ -485,7 +494,7 @@ pub fn parse_retry_after_value(value: &str) -> Option<Duration> {
 /// Джиттер ±25% вокруг базы, с повторным потолком: параллельные книги/поиски
 /// не должны ретраиться синхронно.
 pub fn jittered_delay(base: Duration, entropy: u64) -> Duration {
-    let millis = base.as_millis() as u64;
+    let millis = base.min(MAX_RETRY_AFTER).as_millis() as u64;
     if millis == 0 {
         return Duration::ZERO;
     }
@@ -583,14 +592,25 @@ const STRONG_CLOUDFLARE_MARKERS: &[&str] = &[
 /// Слабые/текстовые маркеры CF (могут встречаться в названиях книг).
 const SOFT_CLOUDFLARE_MARKERS: &[&str] = &["just a moment", "attention required"];
 
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 pub fn looks_like_cloudflare_body(body: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(body).to_lowercase();
+    let text = String::from_utf8_lossy(body);
     STRONG_CLOUDFLARE_MARKERS
         .iter()
-        .any(|marker| text.contains(marker))
+        .any(|marker| contains_ascii_ignore_case(&text, marker))
         || SOFT_CLOUDFLARE_MARKERS
             .iter()
-            .any(|marker| text.contains(marker))
+            .any(|marker| contains_ascii_ignore_case(&text, marker))
 }
 
 fn has_flibusta_search_elements(document: &Html, body: &str) -> bool {
@@ -609,10 +629,9 @@ fn has_flibusta_search_elements(document: &Html, body: &str) -> bool {
 }
 
 fn looks_like_search_cloudflare_page(document: &Html, body: &str) -> bool {
-    let text = body.to_lowercase();
     if STRONG_CLOUDFLARE_MARKERS
         .iter()
-        .any(|marker| text.contains(marker))
+        .any(|marker| contains_ascii_ignore_case(body, marker))
     {
         return true;
     }
@@ -621,12 +640,12 @@ fn looks_like_search_cloudflare_page(document: &Html, body: &str) -> bool {
     }
     let has_soft = SOFT_CLOUDFLARE_MARKERS
         .iter()
-        .any(|marker| text.contains(marker));
+        .any(|marker| contains_ascii_ignore_case(body, marker));
     has_soft
-        && (text.contains("cloudflare")
-            || text.contains("cdn-cgi")
-            || text.contains("ray id")
-            || text.contains("cf-"))
+        && (contains_ascii_ignore_case(body, "cloudflare")
+            || contains_ascii_ignore_case(body, "cdn-cgi")
+            || contains_ascii_ignore_case(body, "ray id")
+            || contains_ascii_ignore_case(body, "cf-"))
 }
 
 /// Cloudflare по метаданным транспортного ответа (без reqwest-заголовков).

@@ -78,9 +78,13 @@ impl ResponseMeta {
 
     /// Заголовок по имени без учёта регистра; `None`, если отсутствует.
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers
-            .get(&name.to_ascii_lowercase())
-            .map(String::as_str)
+        if name.bytes().all(|b| !b.is_ascii_uppercase()) {
+            self.headers.get(name).map(String::as_str)
+        } else {
+            self.headers
+                .get(&name.to_ascii_lowercase())
+                .map(String::as_str)
+        }
     }
 
     /// Все значения заголовка (сохраняет повторяющиеся `Set-Cookie`).
@@ -256,7 +260,11 @@ pub trait Transport: Send + Sync {
             _ => (false, None),
         };
         if append {
-            let existing_len = tokio::fs::metadata(dest).await.map_or(0, |m| m.len());
+            let existing_len = match tokio::fs::metadata(dest).await {
+                Ok(m) => m.len(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+                Err(e) => return Err(TransportError::Network(e.to_string())),
+            };
             let from = requested_from.unwrap_or(0);
             if existing_len != from {
                 return Err(TransportError::Network(
@@ -360,16 +368,17 @@ pub trait Transport: Send + Sync {
             };
             drop(file);
             if let Some(expected) = meta.content_length {
-                if total < expected {
+                if total != expected {
                     let _ = tokio::fs::remove_file(&staging).await;
                     return Err(TransportError::Network(format!(
-                        "поток оборвался: получено {total} из {expected} байт"
+                        "поток оборвался или не совпал размер: получено {total} из {expected} байт"
                     )));
                 }
             }
-            tokio::fs::rename(&staging, dest)
-                .await
-                .map_err(|e| TransportError::Network(e.to_string()))?;
+            if let Err(e) = tokio::fs::rename(&staging, dest).await {
+                let _ = tokio::fs::remove_file(&staging).await;
+                return Err(TransportError::Network(e.to_string()));
+            }
         }
         Ok(meta)
     }

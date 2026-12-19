@@ -26,6 +26,35 @@ fn parse_filter_ids(queries: &[String]) -> Result<Vec<u64>, String> {
     Ok(ids)
 }
 
+fn check_one(id: u64, stored: Option<&store::StoredBook>) -> CheckBook {
+    match stored {
+        Some(stored_book) => {
+            // Передаём &Path напрямую, чтобы не потерять не-UTF-8 имена через display().
+            let path_str = stored_book.path.display().to_string();
+            match validate::check_book_file(&stored_book.path) {
+                Ok(()) => CheckBook {
+                    id,
+                    status: CheckStatus::Present,
+                    path: Some(path_str),
+                    error: None,
+                },
+                Err(error) => CheckBook {
+                    id,
+                    status: CheckStatus::Invalid,
+                    path: Some(path_str),
+                    error: Some(error.to_string()),
+                },
+            }
+        }
+        None => CheckBook {
+            id,
+            status: CheckStatus::Missing,
+            path: None,
+            error: None,
+        },
+    }
+}
+
 /// Оффлайн-аудит целевой папки библиотеки без чтения сетевой конфигурации.
 pub(crate) fn run_check(
     library: &Path,
@@ -95,35 +124,34 @@ pub(crate) fn run_check(
         ids
     };
 
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(expected.len().max(1));
     let mut books = Vec::with_capacity(expected.len());
-    for id in expected {
-        let book = match by_id.get(&id) {
-            Some(stored_book) => {
-                // Передаём &Path напрямую, чтобы не потерять не-UTF-8 имена через display().
-                let path_str = stored_book.path.display().to_string();
-                match validate::check_book_file(&stored_book.path) {
-                    Ok(()) => CheckBook {
-                        id,
-                        status: CheckStatus::Present,
-                        path: Some(path_str),
-                        error: None,
-                    },
-                    Err(error) => CheckBook {
-                        id,
-                        status: CheckStatus::Invalid,
-                        path: Some(path_str),
-                        error: Some(error.to_string()),
-                    },
-                }
+    if workers <= 1 || expected.len() <= 2 {
+        for &id in &expected {
+            books.push(check_one(id, by_id.get(&id)));
+        }
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let mut results: Vec<Option<CheckBook>> = (0..expected.len()).map(|_| None).collect();
+        let slots = std::sync::Mutex::new(&mut results);
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                scope.spawn(|| loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if idx >= expected.len() {
+                        break;
+                    }
+                    let id = expected[idx];
+                    let entry = check_one(id, by_id.get(&id));
+                    slots.lock().unwrap_or_else(|p| p.into_inner())[idx] = Some(entry);
+                });
             }
-            None => CheckBook {
-                id,
-                status: CheckStatus::Missing,
-                path: None,
-                error: None,
-            },
-        };
-        books.push(book);
+        });
+        books.extend(results.into_iter().flatten());
     }
 
     let present = books

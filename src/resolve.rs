@@ -36,6 +36,11 @@ pub fn parse_book_id(raw: &str) -> Result<u64, String> {
     if trimmed.contains("://") || trimmed.starts_with("//") || trimmed.starts_with('/') {
         return Err(format!("некорректная ссылка на книгу: {raw}"));
     }
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "некорректный id книги: {raw} (ожидается число или /b/<id>)"
+        ));
+    }
     let id = trimmed
         .parse::<u64>()
         .map_err(|_| format!("некорректный id книги: {raw} (ожидается число или /b/<id>)"))?;
@@ -205,7 +210,12 @@ fn urlencode(s: &str) -> String {
                     out.push(*b as char);
                 }
             }
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
         }
     }
     out
@@ -213,9 +223,29 @@ fn urlencode(s: &str) -> String {
 
 const SECTION_MARKERS: [&str; 3] = ["Найденные писатели", "Найденные серии", "Найденные книги"];
 
-/// Ищет заголовок секции в HTML, игнорируя атрибуты тегов, `<title>`,
-/// `<script>` и `<style>`. Сначала ищет внутри `<h1>..<h6>`, затем —
-/// в обычном тексте. Возвращает диапазон байт совпадения `(start, end)`.
+fn find_raw_end_tag(html: &str, from: usize, tag: &str) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut i = from;
+    while i + 2 + tag.len() <= bytes.len() {
+        if bytes[i] == b'<'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2..i + 2 + tag.len()].eq_ignore_ascii_case(tag.as_bytes())
+        {
+            let after = i + 2 + tag.len();
+            if after < bytes.len() && (bytes[after] == b'>' || bytes[after].is_ascii_whitespace()) {
+                if let Some(rel_gt) = bytes[after..].iter().position(|&b| b == b'>') {
+                    return Some(after + rel_gt + 1);
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Ищет заголовок секции в HTML, игнорируя атрибуты тегов, комментарии,
+/// `<title>`, `<script>`, `<style>` и `<textarea>`. Сначала ищет внутри `<h1>..<h6>`,
+/// затем — в обычном тексте. Возвращает диапазон байт совпадения `(start, end)`.
 fn find_section_marker(html: &str, marker: &str, from: usize) -> Option<(usize, usize)> {
     let bytes = html.as_bytes();
     let mut in_tag = false;
@@ -241,9 +271,26 @@ fn find_section_marker(html: &str, marker: &str, from: usize) -> Option<(usize, 
         }
         if b == b'<' {
             let rest = &html[i + 1..];
+            if let Some(comment) = rest.strip_prefix("!--") {
+                if let Some(end_rel) = comment.find("-->") {
+                    i = i + 1 + 3 + end_rel + 3;
+                    continue;
+                }
+                break;
+            }
             if let Some(tag_name) = parse_tag_name(rest) {
                 let closing = rest.starts_with('/');
-                if is_skip_tag(tag_name) {
+                if !closing && is_raw_text_tag(tag_name) {
+                    if let Some(tag_close) = bytes[i + 1..].iter().position(|&ch| ch == b'>') {
+                        let content_start = i + 2 + tag_close;
+                        if let Some(after_end) = find_raw_end_tag(html, content_start, tag_name) {
+                            i = after_end;
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                if tag_name.eq_ignore_ascii_case("title") {
                     if closing {
                         skip_depth = skip_depth.saturating_sub(1);
                     } else {
@@ -281,9 +328,8 @@ fn parse_tag_name(after_lt: &str) -> Option<&str> {
     (len > 0).then(|| &s[..len])
 }
 
-fn is_skip_tag(name: &str) -> bool {
-    name.eq_ignore_ascii_case("title")
-        || name.eq_ignore_ascii_case("script")
+fn is_raw_text_tag(name: &str) -> bool {
+    name.eq_ignore_ascii_case("script")
         || name.eq_ignore_ascii_case("style")
         || name.eq_ignore_ascii_case("textarea")
 }
@@ -664,8 +710,11 @@ fn parse_order_text(text: &str) -> Option<u32> {
 
 fn find_sequence_row_container(input: ElementRef<'_>) -> Option<ElementRef<'_>> {
     input.ancestors().filter_map(ElementRef::wrap).find(|el| {
-        matches!(el.value().name(), "tr" | "li" | "p" | "div" | "dd")
-            && el.select(&CHECKBOXES).count() == 1
+        if !matches!(el.value().name(), "tr" | "li" | "p" | "div" | "dd") {
+            return false;
+        }
+        let mut checkboxes = el.select(&CHECKBOXES);
+        checkboxes.next().is_some() && checkboxes.next().is_none()
     })
 }
 
@@ -789,9 +838,33 @@ pub fn normalize_title(s: &str) -> String {
         .join(" ")
 }
 
+fn is_roman_numeral(word: &str) -> bool {
+    matches!(
+        word,
+        "i" | "ii"
+            | "iii"
+            | "iv"
+            | "v"
+            | "vi"
+            | "vii"
+            | "viii"
+            | "ix"
+            | "x"
+            | "xi"
+            | "xii"
+            | "xiii"
+            | "xiv"
+            | "xv"
+    )
+}
+
 fn is_volume_group(content: &str) -> bool {
     let lower = content.to_lowercase().replace('ё', "е");
-    if !lower.chars().any(|c| c.is_ascii_digit()) {
+    let has_number = lower.chars().any(|c| c.is_ascii_digit())
+        || lower
+            .split(|c: char| !c.is_alphanumeric())
+            .any(is_roman_numeral);
+    if !has_number {
         return false;
     }
     lower.split(|c: char| !c.is_alphanumeric()).any(|word| {
@@ -1314,5 +1387,40 @@ mod tests {
         assert_eq!(books[0].order, Some(1));
         assert_eq!(books[1].id, 10);
         assert_eq!(books[1].order, Some(2));
+    }
+
+    #[test]
+    fn parse_book_id_rejects_plus_and_section_marker_skips_comments_and_scripts() {
+        assert!(parse_book_id("+42").is_err());
+        assert_eq!(classify("+42"), QueryKind::Text("+42".into()));
+
+        let html = r#"
+        <!-- <h3>Найденные книги</h3> -->
+        <script>if (a < b && "<h3>Найденные книги</h3>") {}</script>
+        <h3>Найденные книги</h3>
+        <ul><li><a href="/b/77">Настоящая книга</a></li></ul>
+        "#;
+        let books = parse_books(html);
+        assert_eq!(books.iter().map(|b| b.id).collect::<Vec<_>>(), [77]);
+    }
+
+    #[test]
+    fn dedupe_keeps_roman_numeral_volumes() {
+        let candidates = vec![
+            Candidate {
+                id: 1,
+                title: "Эпопея (Том I)".into(),
+                author: Some("Автор".into()),
+                order: None,
+            },
+            Candidate {
+                id: 2,
+                title: "Эпопея (Том II)".into(),
+                author: Some("Автор".into()),
+                order: None,
+            },
+        ];
+        let deduped = dedupe_by_title(candidates);
+        assert_eq!(deduped.len(), 2);
     }
 }

@@ -218,7 +218,8 @@ pub fn load_report(path: &Path) -> Result<ParsedReport, String> {
 
     let Ok(first_value) = serde_json::from_str::<Value>(&first_line) else {
         // Вероятно, многострочный форматированный JSON или невалидная первая строка.
-        let mut rest = first_line;
+        let mut rest = "\n".repeat(first_no.saturating_sub(1));
+        rest.push_str(&first_line);
         rest.push('\n');
         reader
             .read_to_string(&mut rest)

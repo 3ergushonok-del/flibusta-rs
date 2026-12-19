@@ -122,26 +122,33 @@ pub(crate) fn is_loopback_base(base: &str) -> bool {
     let Ok(url) = reqwest::Url::parse(base) else {
         return false;
     };
-    match url.host_str() {
-        Some("localhost") => true,
-        Some(host) => host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .parse::<std::net::IpAddr>()
-            .map(|ip| ip.is_loopback())
-            .unwrap_or(false),
-        None => false,
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
     }
+    let lower = bare.to_ascii_lowercase();
+    lower == "localhost" || lower.ends_with(".localhost") || lower == "localhost.localdomain"
 }
 
 /// Нормализует базовый URL зеркала: только http/https с хостом, без
-/// query/fragment и хвостового слэша. Текст ошибки URL не повторяет.
+/// учётных данных, query/fragment и хвостового слэша. Текст ошибки URL не повторяет.
 pub fn normalize_base_url(raw: &str) -> Result<String, ConfigError> {
     let parsed = reqwest::Url::parse(raw.trim())
         .map_err(|_| ConfigError::InvalidBaseUrl("не разобран".to_string()))?;
     if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
         return Err(ConfigError::InvalidBaseUrl(
             "нужна схема http/https и хост".to_string(),
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ConfigError::InvalidBaseUrl(
+            "базовый URL не должен содержать логин или пароль".to_string(),
         ));
     }
     if parsed.query().is_some() || parsed.fragment().is_some() {
@@ -216,7 +223,7 @@ pub fn resolve_proxy(
 pub fn parse_creds(text: &str) -> Option<(String, String)> {
     let mut user = None;
     let mut pass = None;
-    for line in text.lines() {
+    for line in text.trim_start_matches('\u{feff}').lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -397,5 +404,17 @@ mod tests {
             normalize_proxy_url("socks5://127.0.0.1:1080/").unwrap(),
             Some("socks5://127.0.0.1:1080".to_string())
         );
+    }
+
+    #[test]
+    fn parse_creds_strips_utf8_bom_and_base_url_rejects_userinfo() {
+        let bom_creds = "\u{feff}FLIBUSTA_USER=alice\nFLIBUSTA_PASS=secret\n";
+        assert_eq!(
+            parse_creds(bom_creds),
+            Some(("alice".to_string(), "secret".to_string()))
+        );
+        assert!(normalize_base_url("https://user:pass@flibusta.is").is_err());
+        assert!(is_loopback_base("http://sub.localhost.:8080"));
+        assert!(is_loopback_base("http://localhost.localdomain"));
     }
 }

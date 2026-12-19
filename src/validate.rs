@@ -57,7 +57,7 @@ pub struct Book {
     pub metadata: Metadata,
 }
 
-fn is_zip_magic(head: &[u8]) -> bool {
+pub(crate) fn is_zip_magic(head: &[u8]) -> bool {
     matches!(
         head.get(..4),
         Some(b"PK\x03\x04" | b"PK\x05\x06" | b"PK\x07\x08")
@@ -116,16 +116,17 @@ fn inspect_file_with_options(
     match head {
         [b'<', 0, ..] => inspect_xml(reader, Some(xml::Encoding::Utf16Le), require_body_content),
         [0, b'<', ..] => inspect_xml(reader, Some(xml::Encoding::Utf16Be), require_body_content),
-        _ if windows_1251_decl_end(head).is_some() => {
+        _ => {
             if let Some(end) = windows_1251_decl_end(head) {
                 reader.consume(end);
+                let decoded = encoding_rs_io::DecodeReaderBytesBuilder::new()
+                    .encoding(Some(encoding_rs::WINDOWS_1251))
+                    .build(reader);
+                inspect_xml(decoded, Some(xml::Encoding::Utf8), require_body_content)
+            } else {
+                inspect_xml(reader, None, require_body_content)
             }
-            let decoded = encoding_rs_io::DecodeReaderBytesBuilder::new()
-                .encoding(Some(encoding_rs::WINDOWS_1251))
-                .build(reader);
-            inspect_xml(decoded, Some(xml::Encoding::Utf8), require_body_content)
         }
-        _ => inspect_xml(reader, None, require_body_content),
     }
 }
 
@@ -149,18 +150,30 @@ fn windows_1251_decl_end(head: &[u8]) -> Option<usize> {
     let decl_close = after_prefix.windows(2).position(|pair| pair == b"?>")?;
     let declaration = std::str::from_utf8(&after_prefix[..decl_close]).ok()?;
     let lower = declaration.to_ascii_lowercase();
-    let pos = lower.find("encoding")?;
-    if pos > 0 && !declaration.as_bytes()[pos - 1].is_ascii_whitespace() {
-        return None;
+    let mut search_from = 0usize;
+    let mut matches_1251 = false;
+    while let Some(rel) = lower[search_from..].find("encoding") {
+        let pos = search_from + rel;
+        search_from = pos + "encoding".len();
+        if pos > 0 && !declaration.as_bytes()[pos - 1].is_ascii_whitespace() {
+            continue;
+        }
+        let rest = &declaration[search_from..];
+        let Some(value) = rest.trim_start().strip_prefix('=').map(str::trim_start) else {
+            continue;
+        };
+        let Some((quote, value)) = value.split_at_checked(1) else {
+            continue;
+        };
+        if matches!(quote, "\"" | "'") {
+            if let Some((label, _)) = value.split_once(quote) {
+                let label = label.trim();
+                matches_1251 = label.eq_ignore_ascii_case("windows-1251")
+                    || label.eq_ignore_ascii_case("cp1251");
+                break;
+            }
+        }
     }
-    let rest = &declaration[pos + "encoding".len()..];
-    let value = rest.trim_start().strip_prefix('=').map(str::trim_start)?;
-    let (quote, value) = value.split_at_checked(1)?;
-    let matches_1251 = matches!(quote, "\"" | "'")
-        && value.split_once(quote).is_some_and(|(label, _)| {
-            let label = label.trim();
-            label.eq_ignore_ascii_case("windows-1251") || label.eq_ignore_ascii_case("cp1251")
-        });
     matches_1251.then_some(bom_len + ws_len + 5 + decl_close + 2)
 }
 
@@ -211,10 +224,13 @@ fn extract_from_zip_with_limits(
         // Сначала проверяем имя через raw-заголовок, чтобы неподдерживаемый метод
         // сжатия не-FB2 файла (напр. readme.txt) не маскировал NoFb2InArchive.
         let (is_file, is_fb2) = match archive.by_index_raw(index) {
-            Ok(raw) => (
-                raw.is_file(),
-                raw.name().to_ascii_lowercase().ends_with(".fb2"),
-            ),
+            Ok(raw) => {
+                let name = raw.name();
+                (
+                    raw.is_file(),
+                    name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".fb2"),
+                )
+            }
             Err(error) => {
                 last_error = Some(ValidateError::BadArchive(error));
                 continue;
@@ -312,6 +328,10 @@ impl Author {
 }
 
 fn append_metadata(field: &mut String, text: &str) {
+    if field.len() + text.len() <= MAX_METADATA_BYTES {
+        field.push_str(text);
+        return;
+    }
     for ch in text.chars() {
         if field.len() + ch.len_utf8() > MAX_METADATA_BYTES {
             break;
@@ -342,6 +362,7 @@ fn inspect_xml(
     config.ignore_invalid_encoding_declarations = encoding == Some(xml::Encoding::Utf8);
     let parser = config.create_reader(reader);
     let mut stack = Vec::<String>::new();
+    let mut title_info_depth = 0usize;
     let mut root_seen = false;
     let mut body_seen = false;
     let mut body_has_content = false;
@@ -373,7 +394,7 @@ fn inspect_xml(
                 let in_title = stack.last().is_some_and(|tag| tag == "title-info");
                 let title_metadata = in_title || stack.len() == 1;
                 if name == "book-title"
-                    && stack.iter().any(|tag| tag == "title-info")
+                    && title_info_depth > 0
                     && !title.is_empty()
                     && !title.ends_with(char::is_whitespace)
                 {
@@ -392,6 +413,9 @@ fn inspect_xml(
                         }
                     }
                 }
+                if name == "title-info" {
+                    title_info_depth += 1;
+                }
                 stack.push(name);
             }
             XmlEvent::Characters(text) => {
@@ -409,7 +433,7 @@ fn inspect_xml(
                         _ => continue,
                     };
                     append_metadata(field, &text);
-                } else if tag == Some("book-title") && stack.iter().any(|tag| tag == "title-info") {
+                } else if tag == Some("book-title") && title_info_depth > 0 {
                     append_metadata(&mut title, &text);
                 }
             }
@@ -425,7 +449,11 @@ fn inspect_xml(
                         }
                     }
                 }
-                stack.pop();
+                if let Some(popped) = stack.pop() {
+                    if popped == "title-info" {
+                        title_info_depth = title_info_depth.saturating_sub(1);
+                    }
+                }
             }
             _ => {}
         }

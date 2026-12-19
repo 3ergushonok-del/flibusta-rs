@@ -2,7 +2,7 @@
 
 use std::{
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU32, AtomicU64, Ordering},
@@ -12,14 +12,17 @@ use std::{
 };
 
 use futures_util::StreamExt;
-use reqwest::{redirect, Client, StatusCode, Url};
+use reqwest::{
+    dns::{Addrs, Name, Resolve, Resolving},
+    redirect, Client, StatusCode, Url,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::{
     report::ErrorKind,
     session::{
         is_cloudflare_meta, jittered_delay, looks_like_cloudflare_body, looks_like_login_page,
-        parse_retry_after_value, Session, Timeouts, UA,
+        parse_retry_after_value, Session, SessionError, Timeouts, UA,
     },
     transport::{HttpTransport, ResponseMeta, StreamResponse, Transport},
     validate::{self, MAX_DOWNLOAD_BYTES},
@@ -118,7 +121,12 @@ async fn write_validators(part: &Path, validators: &PartValidators) {
     if validators.is_empty() {
         let _ = tokio::fs::remove_file(path).await;
     } else if let Ok(bytes) = serde_json::to_vec(validators) {
-        let _ = tokio::fs::write(path, bytes).await;
+        if tokio::fs::write(&path, bytes).await.is_err() {
+            // Не оставляем устаревший .part.meta от прошлой версии книги.
+            let _ = tokio::fs::remove_file(&path).await;
+        }
+    } else {
+        let _ = tokio::fs::remove_file(&path).await;
     }
 }
 
@@ -296,13 +304,41 @@ pub struct DownloadCtx<'a> {
     pub progress: Option<&'a ProgressCtx>,
 }
 
+#[derive(Debug)]
+struct SafeDnsResolver;
+
+impl Resolve for SafeDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        Box::pin(async move {
+            let ips = resolve_host_ips_async(&host, 0).await?;
+            let mut safe: Vec<SocketAddr> = Vec::with_capacity(ips.len());
+            for ip in ips {
+                if is_disallowed_ip(ip) {
+                    return Err(Box::new(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "blocked DNS resolution to private or disallowed IP",
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>);
+                }
+                safe.push(SocketAddr::new(ip, 0));
+            }
+            let addrs: Addrs = Box::new(safe.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
 fn static_redirect_policy() -> redirect::Policy {
     redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= MAX_STATIC_REDIRECTS {
             return attempt.error("too many redirects");
         }
         let initial = attempt.previous().first();
-        if is_allowed_redirect_target(attempt.url(), initial) {
+        // Здесь проверяем только схему, литеральные IP и .localhost без
+        // синхронного DNS на потоке Tokio: для direct-клиента DNS-резолв
+        // и pinning безопасных IP делает SafeDnsResolver, а для proxy — сам прокси.
+        if is_allowed_redirect_target_with(attempt.url(), initial, |_, _| Vec::new()) {
             attempt.follow()
         } else {
             attempt.error("blocked redirect to private or disallowed host")
@@ -312,18 +348,24 @@ fn static_redirect_policy() -> redirect::Policy {
 
 impl Fetcher {
     pub fn new(proxy: Option<&str>, timeouts: Timeouts) -> Result<Self, reqwest::Error> {
-        let client = || {
-            Client::builder()
+        let client = |with_safe_dns: bool| {
+            let builder = Client::builder()
                 .user_agent(UA)
                 .connect_timeout(timeouts.connect)
                 .read_timeout(timeouts.read)
                 .timeout(timeouts.per_book)
-                .redirect(static_redirect_policy())
+                .redirect(static_redirect_policy());
+            if with_safe_dns {
+                builder.dns_resolver(Arc::new(SafeDnsResolver))
+            } else {
+                builder
+            }
         };
-        let direct: Arc<dyn Transport> = Arc::new(HttpTransport::new(client().no_proxy().build()?));
+        let direct: Arc<dyn Transport> =
+            Arc::new(HttpTransport::new(client(true).no_proxy().build()?));
         let proxy = proxy.map(|proxy| {
             let built = reqwest::Proxy::all(proxy)
-                .and_then(|proxy| client().proxy(proxy).build())
+                .and_then(|proxy| client(false).proxy(proxy).build())
                 .map_err(|error| error.without_url().to_string());
             built.map(|client| Arc::new(HttpTransport::new(client)) as Arc<dyn Transport>)
         });
@@ -374,10 +416,13 @@ impl Fetcher {
                 Err((FetchError::Unauthorized, _))
                     if refreshed_at != Some(generation) && attempt < ATTEMPTS =>
                 {
-                    session
-                        .refresh(generation, creds)
-                        .await
-                        .map_err(|e| (FetchError::Login(e.to_string()), attempt))?;
+                    session.refresh(generation, creds).await.map_err(|e| {
+                        let mapped = match e {
+                            SessionError::Cloudflare(status) => FetchError::Cloudflare(status),
+                            other => FetchError::Login(other.to_string()),
+                        };
+                        (mapped, attempt)
+                    })?;
                     refreshed_at = Some(session.generation());
                 }
                 Err((FetchError::Cloudflare(_), retry_after))
@@ -442,8 +487,11 @@ impl Fetcher {
         .await;
         match outcome {
             Ok(_) => Ok(part_path.to_path_buf()),
-            Err(RedirectOrError::Redirect(location)) => {
-                self.fetch_static(&location, part_path, progress, Some(&url))
+            Err(RedirectOrError::Redirect {
+                location,
+                ignore_existing,
+            }) => {
+                self.fetch_static(&location, part_path, progress, Some(&url), ignore_existing)
                     .await
             }
             Err(RedirectOrError::Error(err)) => Err(err),
@@ -456,6 +504,7 @@ impl Fetcher {
         part_path: &Path,
         progress: Option<&ProgressCtx>,
         base: Option<&Url>,
+        ignore_existing: bool,
     ) -> Result<PathBuf, (FetchError, Option<Duration>)> {
         let direct = receive_from(
             self.direct.as_ref(),
@@ -464,6 +513,8 @@ impl Fetcher {
             true,
             progress,
             base,
+            ignore_existing,
+            true,
         )
         .await;
         let should_retry_via_proxy = matches!(
@@ -480,9 +531,18 @@ impl Fetcher {
                 let proxy = proxy
                     .as_ref()
                     .map_err(|error| (FetchError::Network(error.clone()), None))?;
-                return receive_from(proxy.as_ref(), location, part_path, true, progress, base)
-                    .await
-                    .map(|_| part_path.to_path_buf());
+                return receive_from(
+                    proxy.as_ref(),
+                    location,
+                    part_path,
+                    true,
+                    progress,
+                    base,
+                    ignore_existing,
+                    false,
+                )
+                .await
+                .map(|_| part_path.to_path_buf());
             }
         }
         direct.map(|_| part_path.to_path_buf())
@@ -491,7 +551,10 @@ impl Fetcher {
 
 #[derive(Debug)]
 enum RedirectOrError {
-    Redirect(String),
+    Redirect {
+        location: String,
+        ignore_existing: bool,
+    },
     Error((FetchError, Option<Duration>)),
 }
 
@@ -557,10 +620,13 @@ async fn receive_with_range_retry(
         .map_err(|e| RedirectOrError::Error((FetchError::Network(e.to_string()), None)))?;
     let meta = response.meta.clone();
     if meta.is_redirection() {
-        match file_location(&meta) {
+        match file_location_async(&meta, !delegate_redirect).await {
             LocationTarget::Valid(location) => {
                 if delegate_redirect {
-                    return Err(RedirectOrError::Redirect(location));
+                    return Err(RedirectOrError::Redirect {
+                        location,
+                        ignore_existing,
+                    });
                 }
                 if redirect_depth >= MAX_STATIC_REDIRECTS {
                     return Err(RedirectOrError::Error((
@@ -661,8 +727,11 @@ async fn receive_with_range_retry(
         Err((FetchError::InvalidBook, _))
             if delegate_redirect && meta.header("location").is_some() =>
         {
-            match file_location(&meta) {
-                LocationTarget::Valid(location) => Err(RedirectOrError::Redirect(location)),
+            match file_location_async(&meta, false).await {
+                LocationTarget::Valid(location) => Err(RedirectOrError::Redirect {
+                    location,
+                    ignore_existing,
+                }),
                 LocationTarget::Blocked(reason) => Err(RedirectOrError::Error((
                     FetchError::BlockedRedirect(reason),
                     None,
@@ -676,6 +745,7 @@ async fn receive_with_range_retry(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn receive_from(
     transport: &dyn Transport,
     url: &str,
@@ -683,10 +753,12 @@ async fn receive_from(
     allow_restart: bool,
     progress: Option<&ProgressCtx>,
     base: Option<&Url>,
+    ignore_existing: bool,
+    resolve_dns: bool,
 ) -> Result<Vec<u8>, (FetchError, Option<Duration>)> {
     let initial = Url::parse(url)
         .map_err(|_| (FetchError::BlockedRedirect("некорректный URL".into()), None))?;
-    if !is_allowed_redirect_target(&initial, base) {
+    if !is_allowed_redirect_target_async(&initial, base, resolve_dns).await {
         return Err((
             FetchError::BlockedRedirect("запрещённый целевой URL".into()),
             None,
@@ -700,13 +772,13 @@ async fn receive_from(
         progress,
         false,
         0,
-        false,
+        ignore_existing,
     )
     .await
     {
         Ok(head) => Ok(head),
         Err(RedirectOrError::Error(err)) => Err(err),
-        Err(RedirectOrError::Redirect(_)) => unreachable!(),
+        Err(RedirectOrError::Redirect { .. }) => unreachable!(),
     }
 }
 
@@ -724,26 +796,70 @@ fn is_cgnat(ip: Ipv4Addr) -> bool {
 }
 
 fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    let is_this_network = octets[0] == 0;
+    let is_ietf_protocol = octets[0] == 192 && octets[1] == 0 && octets[2] == 0;
+    let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+    let is_reserved_future = octets[0] >= 240;
     ip.is_loopback()
         || ip.is_private()
         || ip.is_link_local()
         || ip.is_unspecified()
         || ip.is_broadcast()
         || ip.is_multicast()
+        || ip.is_documentation()
         || is_cgnat(ip)
+        || is_this_network
+        || is_ietf_protocol
+        || is_benchmark
+        || is_reserved_future
 }
 
 fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
-    let seg0 = ip.segments()[0];
-    let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
-    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+    let seg = ip.segments();
+    let is_unique_local = (seg[0] & 0xfe00) == 0xfc00;
+    let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
+    let is_documentation = seg[0] == 0x2001 && seg[1] == 0x0db8;
+    let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+    let is_nat64 = seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0
+        && seg[5] == 0;
+    let nat64_v4 = is_nat64.then(|| {
+        Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            (seg[6] & 0xff) as u8,
+            (seg[7] >> 8) as u8,
+            (seg[7] & 0xff) as u8,
+        )
+    });
+    let is_6to4_disallowed = seg[0] == 0x2002
+        && is_disallowed_ipv4(Ipv4Addr::new(
+            (seg[1] >> 8) as u8,
+            (seg[1] & 0xff) as u8,
+            (seg[2] >> 8) as u8,
+            (seg[2] & 0xff) as u8,
+        ));
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
         || is_unique_local
         || is_link_local
+        || is_documentation
+        || is_teredo
+        || nat64_v4.is_some_and(is_disallowed_ipv4)
+        || is_6to4_disallowed
         || ip.to_ipv4_mapped().is_some_and(is_disallowed_ipv4)
         || ip.to_ipv4().is_some_and(is_disallowed_ipv4)
+}
+
+fn is_disallowed_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_disallowed_ipv4(v4),
+        IpAddr::V6(v6) => is_disallowed_ipv6(v6),
+    }
 }
 
 fn resolve_host_ips(host: &str, port: u16) -> Vec<IpAddr> {
@@ -754,34 +870,62 @@ fn resolve_host_ips(host: &str, port: u16) -> Vec<IpAddr> {
         .unwrap_or_default()
 }
 
-fn is_disallowed_host_with<F>(url: &Url, resolve: F) -> bool
-where
-    F: Fn(&str, u16) -> Vec<IpAddr>,
-{
+async fn resolve_host_ips_async(
+    host: &str,
+    port: u16,
+) -> Result<Vec<IpAddr>, Box<dyn std::error::Error + Send + Sync>> {
+    let host = host.to_string();
+    tokio::task::spawn_blocking(move || {
+        use std::net::ToSocketAddrs;
+        (host.as_str(), port)
+            .to_socket_addrs()
+            .map(|addrs| addrs.map(|addr| addr.ip()).collect())
+    })
+    .await
+    .map_err(|e| Box::new(io::Error::other(e)) as Box<dyn std::error::Error + Send + Sync>)?
+    .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+}
+
+enum HostKind {
+    Disallowed,
+    AllowedLiteral,
+    Domain(String),
+}
+
+fn classify_host(url: &Url) -> HostKind {
     let Some(host) = url.host_str() else {
-        return true;
+        return HostKind::Disallowed;
     };
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = bare.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(v4) => is_disallowed_ipv4(v4),
-            IpAddr::V6(v6) => is_disallowed_ipv6(v6),
+        return if is_disallowed_ip(ip) {
+            HostKind::Disallowed
+        } else {
+            HostKind::AllowedLiteral
         };
     }
     let d = host.trim_end_matches('.').to_ascii_lowercase();
     if d == "localhost" || d.ends_with(".localhost") || d == "localhost.localdomain" {
-        return true;
+        return HostKind::Disallowed;
     }
-    // Доменное имя резолвится в IP: блокируем loopback/private/link-local и т.п.
-    // Ошибка резолюции не блокирует (соединение всё равно не состоится), но
-    // DNS-имя с приватной A/AAAA-записью больше не обходит фильтр.
-    let port = url.port_or_known_default().unwrap_or(80);
-    resolve(&d, port).into_iter().any(|ip| match ip {
-        IpAddr::V4(v4) => is_disallowed_ipv4(v4),
-        IpAddr::V6(v6) => is_disallowed_ipv6(v6),
-    })
+    HostKind::Domain(d)
 }
 
+fn is_disallowed_host_with<F>(url: &Url, resolve: F) -> bool
+where
+    F: Fn(&str, u16) -> Vec<IpAddr>,
+{
+    match classify_host(url) {
+        HostKind::Disallowed => true,
+        HostKind::AllowedLiteral => false,
+        HostKind::Domain(d) => {
+            let port = url.port_or_known_default().unwrap_or(80);
+            resolve(&d, port).into_iter().any(is_disallowed_ip)
+        }
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_allowed_redirect_target(target: &Url, base: Option<&Url>) -> bool {
     is_allowed_redirect_target_with(target, base, resolve_host_ips)
 }
@@ -801,7 +945,36 @@ where
     !is_disallowed_host_with(target, resolve)
 }
 
-fn file_location(meta: &ResponseMeta) -> LocationTarget {
+async fn is_allowed_redirect_target_async(
+    target: &Url,
+    base: Option<&Url>,
+    resolve_dns: bool,
+) -> bool {
+    if !matches!(target.scheme(), "http" | "https") || target.host().is_none() {
+        return false;
+    }
+    if let Some(base) = base {
+        if same_host_and_port(target, base) {
+            return true;
+        }
+    }
+    match classify_host(target) {
+        HostKind::Disallowed => false,
+        HostKind::AllowedLiteral => true,
+        HostKind::Domain(d) => {
+            if !resolve_dns {
+                return true;
+            }
+            let port = target.port_or_known_default().unwrap_or(80);
+            resolve_host_ips_async(&d, port)
+                .await
+                .map(|ips| !ips.into_iter().any(is_disallowed_ip))
+                .unwrap_or(true)
+        }
+    }
+}
+
+async fn file_location_async(meta: &ResponseMeta, resolve_dns: bool) -> LocationTarget {
     let Some(location) = meta.header("location") else {
         return LocationTarget::Missing;
     };
@@ -811,7 +984,7 @@ fn file_location(meta: &ResponseMeta) -> LocationTarget {
     let Ok(url) = base.join(location) else {
         return LocationTarget::Blocked("некорректный заголовок Location".into());
     };
-    if is_allowed_redirect_target(&url, Some(&base)) {
+    if is_allowed_redirect_target_async(&url, Some(&base), resolve_dns).await {
         LocationTarget::Valid(url.to_string())
     } else {
         LocationTarget::Blocked("переход на приватный или запрещённый адрес заблокирован".into())
@@ -819,8 +992,11 @@ fn file_location(meta: &ResponseMeta) -> LocationTarget {
 }
 
 fn has_book_signature(head: &[u8]) -> bool {
-    head.starts_with(b"PK")
-        || head.starts_with(&[0xFF, 0xFE])
+    (if head.len() >= 4 {
+        validate::is_zip_magic(head)
+    } else {
+        head.starts_with(b"PK")
+    }) || head.starts_with(&[0xFF, 0xFE])
         || head.starts_with(&[0xFE, 0xFF])
         || head.starts_with(&[b'<', 0])
         || head.starts_with(&[0, b'<'])
@@ -1018,6 +1194,7 @@ async fn receive_append(
             Some(n) if n <= MAX_DOWNLOAD_BYTES => n,
             _ => {
                 let _ = file.flush().await;
+                let _ = file.into_inner().set_len(base_len).await;
                 return Err((FetchError::TooLarge, None));
             }
         };
@@ -1036,16 +1213,19 @@ async fn receive_append(
         .await
         .map_err(|e| (FetchError::Temp(e), None))?;
     if let Some(expected) = expected_total {
-        if count < expected {
+        if count != expected {
             return Err((
                 FetchError::Network(format!(
-                    "поток оборвался: получено {count} из {expected} байт"
+                    "поток оборвался или не совпал размер: получено {count} из {expected} байт"
                 )),
                 None,
             ));
         }
     }
-    classify_non_book_head(&head)?;
+    if let Err(err) = classify_non_book_head(&head) {
+        let _ = file.into_inner().set_len(base_len).await;
+        return Err(err);
+    }
     record_validators_merge(part_path, meta).await;
     Ok((head, count))
 }
@@ -1110,8 +1290,8 @@ async fn receive_fresh(
         }
     }
     if let Some(expected) = expected_total {
-        if count < expected {
-            if has_book_signature(&head) {
+        if count != expected {
+            if count < expected && has_book_signature(&head) && part_len(part_path).await <= count {
                 let _ = commit_fresh(sink, part_path, meta).await;
                 return Err((
                     FetchError::Network(format!(
@@ -1128,7 +1308,7 @@ async fn receive_fresh(
             }
             return Err((
                 FetchError::Network(format!(
-                    "поток оборвался: получено {count} из {expected} байт"
+                    "поток оборвался или не совпал размер: получено {count} из {expected} байт"
                 )),
                 None,
             ));
@@ -1492,7 +1672,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let part = dir.path().join("book-1.part");
         fetcher
-            .fetch_static("https://cdn.example.org/b/1", &part, None, None)
+            .fetch_static("https://cdn.example.org/b/1", &part, None, None, false)
             .await
             .unwrap();
         assert_eq!(tokio::fs::read(&part).await.unwrap(), book);
@@ -1567,6 +1747,8 @@ mod tests {
             true,
             None,
             None,
+            false,
+            false,
         )
         .await
         .unwrap_err();
@@ -1786,5 +1968,75 @@ mod tests {
             load_validators(&part).await.unwrap().etag.as_deref(),
             Some("\"vB\"")
         );
+    }
+
+    #[test]
+    fn ssrf_blocks_extended_reserved_ipv4_and_ipv6_ranges() {
+        let base = Url::parse("https://flibusta.is/b/42/download").unwrap();
+        for blocked in [
+            "http://0.1.2.3/",
+            "http://192.0.2.1/",
+            "http://198.18.0.1/",
+            "http://240.0.0.1/",
+            "http://[64:ff9b::127.0.0.1]/",
+            "http://[2001::1]/",
+            "http://[2002:7f00:1::]/",
+        ] {
+            assert!(
+                !is_allowed_redirect_target(&Url::parse(blocked).unwrap(), Some(&base)),
+                "expected {blocked} to be blocked"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn redirect_after_416_preserves_ignore_existing_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("book-42.part");
+        tokio::fs::write(&part, b"stale-non-book-bytes")
+            .await
+            .unwrap();
+        let full = fb2_with_text("fresh-cdn");
+        let full_for = full.clone();
+        let calls = Arc::new(AtomicU32::new(0));
+        let calls_for = Arc::clone(&calls);
+        let transport = Arc::new(FnTransport(
+            move |url: &str, headers: &[(String, String)]| {
+                let call = calls_for.fetch_add(1, Ordering::SeqCst);
+                let has_range = headers
+                    .iter()
+                    .any(|(name, _)| name.eq_ignore_ascii_case("range"));
+                match call {
+                    0 => {
+                        assert!(has_range);
+                        Ok(stream_response(416, &[], Vec::new(), url))
+                    }
+                    1 => {
+                        assert!(!has_range);
+                        Ok(stream_response(
+                            302,
+                            &[("Location", "https://cdn.example.org/42.fb2")],
+                            Vec::new(),
+                            url,
+                        ))
+                    }
+                    2 => {
+                        assert!(!has_range, "CDN redirect after 416 must not send Range");
+                        assert_eq!(url, "https://cdn.example.org/42.fb2");
+                        Ok(stream_response(200, &[], full_for.clone(), url))
+                    }
+                    other => panic!("unexpected call {other}"),
+                }
+            },
+        ));
+        let fetcher = Fetcher::with_transport(transport.clone(), None, Timeouts::default());
+        let session =
+            Session::with_transport("https://flibusta.is", Timeouts::default(), transport).unwrap();
+        let path = fetcher
+            .attempt_download(&session, 42, &part, true, None)
+            .await
+            .unwrap();
+        assert_eq!(tokio::fs::read(path).await.unwrap(), full);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }

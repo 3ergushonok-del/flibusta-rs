@@ -404,18 +404,26 @@ pub(crate) async fn run_with_transport(
     // status=exists: такие id исключаем из индекса и перекачиваем с --force.
     let mut invalid_existing = HashSet::new();
     if !cli.force {
-        for candidate in &planned {
-            let Some(book) = existing_map.get(&candidate.id).cloned() else {
-                continue;
-            };
-            let path = book.path.clone();
+        let checks: Vec<(u64, PathBuf)> = planned
+            .iter()
+            .filter_map(|candidate| {
+                existing_map
+                    .get(&candidate.id)
+                    .map(|book| (candidate.id, book.path.clone()))
+            })
+            .collect();
+        let mut check_stream = stream::iter(checks.into_iter().map(|(id, path)| async move {
             let valid =
                 tokio::task::spawn_blocking(move || validate::check_book_file(&path).is_ok())
                     .await
                     .unwrap_or(false);
+            (id, valid)
+        }))
+        .buffer_unordered(cli.jobs.min(planned.len()).max(1));
+        while let Some((id, valid)) = check_stream.next().await {
             if !valid {
-                existing_map.remove(&candidate.id);
-                invalid_existing.insert(candidate.id);
+                existing_map.remove(&id);
+                invalid_existing.insert(id);
             }
         }
     }
@@ -491,7 +499,7 @@ pub(crate) async fn run_with_transport(
                         }
                         None => unreachable!("all books have already been saved"),
                     };
-                    let force = force || invalid_existing.contains(&candidate.id);
+                    let overwrite_existing = force || invalid_existing.contains(&candidate.id);
                     download_candidate(
                         session.expect("session required for downloads"),
                         fetcher,
@@ -499,6 +507,7 @@ pub(crate) async fn run_with_transport(
                         target,
                         candidate,
                         force,
+                        overwrite_existing,
                         existing,
                         position + 1,
                         total_planned,
@@ -563,7 +572,8 @@ async fn download_candidate(
     creds: &(String, String),
     target: &Path,
     candidate: Candidate,
-    force: bool,
+    force_redownload: bool,
+    overwrite_existing: bool,
     index: Arc<std::sync::Mutex<HashMap<u64, store::StoredBook>>>,
     progress_index: usize,
     progress_total: usize,
@@ -597,15 +607,15 @@ async fn download_candidate(
         }
     };
     let _download_guard = download_guard;
-    if waited && !force {
-        if let Ok(index) = store::scan(target) {
-            if let Some(book) = index.get(&id) {
+    if waited && !overwrite_existing {
+        if let Ok(Some(book)) = store::find_existing(target, id) {
+            if book.bytes > 0 {
                 fetch::remove_download_artifacts(&part_path).await;
                 return BookReport::exists(id, book.path.display().to_string(), book.bytes, 0);
             }
         }
     }
-    let had_part_before = if force {
+    let had_part_before = if force_redownload {
         false
     } else {
         tokio::fs::metadata(&part_path)
@@ -622,7 +632,7 @@ async fn download_candidate(
             &attempt_counter,
             &fetch::DownloadCtx {
                 part_path: &part_path,
-                force,
+                force: force_redownload,
                 progress: Some(&progress_ctx),
             },
         ),
@@ -657,7 +667,7 @@ async fn download_candidate(
     // книга могла бы сопровождаться отчётом failed/timeout или полный .part
     // удалялся бы под работающим потоком.
     match tokio::task::spawn_blocking(move || {
-        save_candidate(target, candidate, payload, force, index)
+        save_candidate(target, candidate, payload, overwrite_existing, index)
     })
     .await
     {
@@ -682,6 +692,11 @@ struct DownloadGuard {
     _file: std::fs::File,
 }
 
+fn is_lock_contended(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock
+        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error()
+}
+
 /// Межпроцессная блокировка на загрузку одного id: `.part`/`.part.staging`
 /// имеют предсказуемые имена, поэтому параллельные запуски на одну библиотеку
 /// должны сериализоваться, а не писать в общие файлы одновременно.
@@ -691,15 +706,25 @@ async fn acquire_download_guard(
     deadline: Instant,
 ) -> io::Result<(DownloadGuard, bool)> {
     let path = target.join(format!(".flibusta-{id}.download.lock"));
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)?;
-    match file.try_lock_exclusive() {
-        Ok(()) => return Ok((DownloadGuard { _file: file }, false)),
-        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
-        Err(error) => return Err(error),
+    // Файл намеренно не удаляется в Drop: unlink под другим ожидающим процессом
+    // привёл бы к гонке, где третий процесс создаёт новый inode и берёт второй lock.
+    let (file, locked) =
+        tokio::task::spawn_blocking(move || -> io::Result<(std::fs::File, bool)> {
+            let file = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(&path)?;
+            match file.try_lock_exclusive() {
+                Ok(()) => Ok((file, true)),
+                Err(error) if is_lock_contended(&error) => Ok((file, false)),
+                Err(error) => Err(error),
+            }
+        })
+        .await
+        .map_err(io::Error::other)??;
+    if locked {
+        return Ok((DownloadGuard { _file: file }, false));
     }
     loop {
         if Instant::now() >= deadline {
@@ -711,7 +736,7 @@ async fn acquire_download_guard(
         time::sleep(Duration::from_millis(50)).await;
         match file.try_lock_exclusive() {
             Ok(()) => return Ok((DownloadGuard { _file: file }, true)),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) if is_lock_contended(&error) => {}
             Err(error) => return Err(error),
         }
     }
@@ -757,49 +782,21 @@ fn save_candidate(
         .clone()
         .or_else(|| (!candidate.title.is_empty()).then_some(candidate.title))
         .unwrap_or_else(|| format!("book-{id}"));
-    // SHA-256 сохранённого FB2: потоково по извлечённой книге (до записи
-    // в store), без загрузки в память.
-    let sha256 = sha256_of_file(&mut book.file).map_err(|e| {
-        (
-            format!("не удалось вычислить контрольную сумму: {e}"),
-            ErrorKind::Storage,
-        )
-    })?;
     // Серия из FB2-метаданных осмысленно используется в имени файла.
     let name = store::file_name_for(id, &author, &title, book.metadata.sequence.as_ref());
-    let outcome =
-        store::save_indexed(&target, id, &name, &mut book.file, force, &index).map_err(|e| {
-            (
-                format!("не удалось сохранить {}: {e}", target.join(name).display()),
-                ErrorKind::Storage,
-            )
-        })?;
+    let (outcome, sha256) =
+        store::save_indexed_with_sha256(&target, id, &name, &mut book.file, force, &index)
+            .map_err(|e| {
+                (
+                    format!("не удалось сохранить {}: {e}", target.join(name).display()),
+                    ErrorKind::Storage,
+                )
+            })?;
     // Публикация состоялась (или книга уже была): .part больше не нужен.
     drop(book.file);
     fetch::remove_download_artifacts_sync(&part_path);
     let written = matches!(outcome, store::WriteOutcome::Written(_));
-    Ok((outcome, written.then_some(sha256)))
-}
-
-/// SHA-256 потока файла чанками по 64 КиБ.
-fn sha256_of_file(file: &mut std::fs::File) -> io::Result<String> {
-    use sha2::{Digest, Sha256};
-    use std::io::{Read, Seek, SeekFrom};
-    file.seek(SeekFrom::Start(0))?;
-    let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 64 * 1024];
-    loop {
-        let read = file.read(&mut buffer)?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok((outcome, if written { sha256 } else { None }))
 }
 
 fn write_summary(
