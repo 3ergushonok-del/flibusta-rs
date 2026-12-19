@@ -228,7 +228,8 @@ fn extract_from_zip_with_limits(
                 let name = raw.name();
                 (
                     raw.is_file(),
-                    name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".fb2"),
+                    name.len() >= 4
+                        && name.as_bytes()[name.len() - 4..].eq_ignore_ascii_case(b".fb2"),
                 )
             }
             Err(error) => {
@@ -555,6 +556,17 @@ mod tests {
             extract_book(invalid),
             Err(ValidateError::NoFb2InArchive)
         ));
+    }
+
+    #[test]
+    fn non_ascii_zip_entry_names_are_handled_without_panicking() {
+        let weird = zip_with_entries(&[("😀a", zip::CompressionMethod::Stored, b"not fb2")]);
+        assert!(matches!(
+            extract_book(weird),
+            Err(ValidateError::NoFb2InArchive)
+        ));
+        let valid = zip_with_entries(&[("Книга 😀.fb2", zip::CompressionMethod::Stored, GOOD_FB2)]);
+        assert!(extract_book(valid).is_ok());
     }
 
     fn zip_with_entries(entries: &[(&str, zip::CompressionMethod, &[u8])]) -> File {

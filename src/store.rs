@@ -158,7 +158,7 @@ pub enum WriteOutcome {
 
 fn book_id(file_name: &str) -> Option<u64> {
     let (_, tail) = file_name.rsplit_once(" [flibusta-")?;
-    if tail.len() < 5 || !tail[tail.len() - 5..].eq_ignore_ascii_case("].fb2") {
+    if tail.len() < 5 || !tail.as_bytes()[tail.len() - 5..].eq_ignore_ascii_case(b"].fb2") {
         return None;
     }
     let id = tail[..tail.len() - 5].parse::<u64>().ok()?;
@@ -831,6 +831,13 @@ mod tests {
         assert_eq!(book_id("A — T [flibusta-42].Fb2"), Some(42));
         assert_eq!(book_id("A — T [flibusta-42].fb2"), Some(42));
         assert_eq!(book_id("A — T [flibusta-42].txt"), None);
+    }
+
+    #[test]
+    fn book_id_handles_non_ascii_tails_without_panicking() {
+        assert_eq!(book_id("X [flibusta-фффф"), None);
+        assert_eq!(book_id("X [flibusta-aяяя"), None);
+        assert_eq!(book_id("X [flibusta-42].txt"), None);
     }
 
     #[test]
