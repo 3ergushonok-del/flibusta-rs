@@ -308,7 +308,9 @@ mod tests {
 
     #[test]
     fn readme_config_example_matches_schema() {
-        let readme = include_str!("../README.md");
+        // На Windows git может отдать CRLF; пример ищем в нормализованном тексте.
+        let readme = include_str!("../README.md").replace("\r\n", "\n");
+        let readme = readme.as_str();
         let start = readme
             .find("```toml\n")
             .expect("в README должен быть пример config.toml в блоке ```toml");

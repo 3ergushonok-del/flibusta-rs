@@ -1305,15 +1305,12 @@ async fn config_base_url_and_library_are_used_by_normal_run() {
     let dir = config_path.parent().unwrap();
     let library = dir.join("Books");
     let cred = credentials(dir);
-    std::fs::write(
-        &config_path,
-        format!(
-            "base_url = \"{}\"\nlibrary = \"{}\"\n",
-            mirror.base,
-            library.display()
-        ),
-    )
-    .unwrap();
+    let config = crate::settings::FileConfig {
+        base_url: Some(mirror.base.clone()),
+        proxy: None,
+        library: Some(library.to_string_lossy().into_owned()),
+    };
+    std::fs::write(&config_path, toml::to_string_pretty(&config).unwrap()).unwrap();
     let cli = Cli::parse_from([
         "flibusta-rs",
         "--cred",
