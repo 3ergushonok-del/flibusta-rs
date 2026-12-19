@@ -203,6 +203,12 @@ impl Session {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// Одна проверочная попытка входа без ретраев и кэширования ошибок.
+    /// Используется `setup`/`doctor`, чтобы не ждать минутами.
+    pub async fn check_login(&self, creds: &(String, String)) -> Result<(), SessionError> {
+        self.login_once(creds).await
+    }
+
     pub fn book_url(&self, id: u64) -> Url {
         self.base
             .join(&format!("/b/{id}/download"))

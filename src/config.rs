@@ -21,19 +21,96 @@ pub enum ConfigError {
         #[source]
         source: std::io::Error,
     },
+    #[error("не удалось прочитать конфиг {path}: {source}")]
+    ConfigIo {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("некорректный конфиг {path}: {message}")]
+    ConfigParse { path: String, message: String },
+    #[error("некорректное значение {key} в конфиге {path}: {reason}")]
+    ConfigValue {
+        path: String,
+        key: String,
+        reason: String,
+    },
+    #[error("не удалось записать конфиг {path}: {source}")]
+    ConfigWriteIo {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("не удалось записать конфиг {path}: {reason}")]
+    ConfigWrite { path: String, reason: String },
+}
+
+/// Источник эффективного значения настройки (для `doctor` и документации).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SettingSource {
+    Cli,
+    Env,
+    Config,
+    Default,
+}
+
+impl SettingSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Cli => "cli",
+            Self::Env => "env",
+            Self::Config => "config",
+            Self::Default => "default",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettingSources {
+    pub base_url: SettingSource,
+    pub proxy: SettingSource,
+    pub library: SettingSource,
 }
 
 pub struct Config {
     pub cred: PathBuf,
+    /// Был ли путь к учётным данным задан явно через `--cred`.
+    pub cred_explicit: bool,
     pub library: PathBuf,
     /// Нормализованный базовый URL зеркала (без хвостового слэша).
     pub base_url: String,
     pub proxy: Option<String>,
+    pub sources: SettingSources,
 }
 
 /// Разрешает каталог библиотеки без сетевой конфигурации (для `--check`).
 pub fn library_dir(library: Option<&Path>) -> PathBuf {
     library_dir_with_home(library, std::env::home_dir().as_deref())
+}
+
+/// То же с учётом `FLIBUSTA_LIBRARY` и `config.toml` (для `--check`).
+pub fn library_dir_configured(library: Option<&Path>) -> Result<PathBuf, ConfigError> {
+    if let Some(library) = library {
+        return Ok(library.to_path_buf());
+    }
+    let env = |key: &str| std::env::var(key).ok();
+    let env_library = env("FLIBUSTA_LIBRARY");
+    if let Some(env_library) = env_library.filter(|value| !value.trim().is_empty()) {
+        return Ok(PathBuf::from(env_library));
+    }
+    let config_path = crate::settings::config_path(&env);
+    let file_config = match &config_path {
+        Some(path) => crate::settings::load_file_config(path)?,
+        None => None,
+    };
+    let cfg_library = file_config.as_ref().and_then(|c| c.library.as_deref());
+    Ok(resolve_library(
+        None,
+        None,
+        cfg_library,
+        std::env::home_dir().as_deref(),
+    ))
 }
 
 fn library_dir_with_home(library: Option<&Path>, home: Option<&Path>) -> PathBuf {
@@ -51,30 +128,48 @@ impl Config {
     /// Конфигурация со значениями по умолчанию (совместимый старый вход).
     pub fn from_paths(cred: Option<PathBuf>, library: Option<PathBuf>) -> Self {
         let home = std::env::home_dir();
+        let cred_explicit = cred.is_some();
         Self {
             cred: cred_path_with_home(cred, home.as_deref()),
+            cred_explicit,
             library: library_dir_with_home(library.as_deref(), home.as_deref()),
             base_url: DEFAULT_BASE_URL.to_string(),
             proxy: None,
+            sources: SettingSources {
+                base_url: SettingSource::Default,
+                proxy: SettingSource::Default,
+                library: SettingSource::Default,
+            },
         }
     }
 
-    /// Конфигурация с CLI-опциями поверх env и значений по умолчанию.
+    /// Конфигурация с CLI-опциями поверх env, `config.toml` и значений по умолчанию.
     ///
-    /// Приоритет для зеркала и прокси: CLI > env (`FLIBUSTA_BASE_URL` /
-    /// `FLIBUSTA_PROXY`) > дефолт (зеркало — [`DEFAULT_BASE_URL`], прокси — отсутствует).
+    /// Приоритет: CLI > env (`FLIBUSTA_BASE_URL` / `FLIBUSTA_PROXY` /
+    /// `FLIBUSTA_LIBRARY`) > `config.toml` (или `FLIBUSTA_CONFIG`) > дефолты.
     pub fn from_options(
         cred: Option<PathBuf>,
         library: Option<PathBuf>,
         base_url: Option<&str>,
         proxy: Option<&str>,
     ) -> Result<Self, ConfigError> {
-        Self::from_options_with_env(cred, library, base_url, proxy, |key| {
-            std::env::var(key).ok()
-        })
+        let env = |key: &str| std::env::var(key).ok();
+        let config_path = crate::settings::config_path(&env);
+        let home = std::env::home_dir();
+        Self::from_options_with_env_home_and_config(
+            cred,
+            library,
+            base_url,
+            proxy,
+            env,
+            home,
+            config_path.as_deref(),
+        )
     }
 
     /// Та же сборка с явным источником env (тесты приоритетов без окружения).
+    /// `FLIBUSTA_CONFIG` из переданного env тоже учитывается; путь ProjectDirs
+    /// здесь не читается, чтобы unit-тесты не зависели от конфига машины.
     pub fn from_options_with_env<E: Fn(&str) -> Option<String>>(
         cred: Option<PathBuf>,
         library: Option<PathBuf>,
@@ -82,13 +177,15 @@ impl Config {
         proxy: Option<&str>,
         env: E,
     ) -> Result<Self, ConfigError> {
-        Self::from_options_with_env_and_home(
+        let config_path = crate::settings::explicit_config_path(&env);
+        Self::from_options_with_env_home_and_config(
             cred,
             library,
             base_url,
             proxy,
             env,
             std::env::home_dir(),
+            config_path.as_deref(),
         )
     }
 
@@ -101,20 +198,105 @@ impl Config {
         env: E,
         home: Option<PathBuf>,
     ) -> Result<Self, ConfigError> {
-        let resolved_proxy = resolve_proxy(proxy, env("FLIBUSTA_PROXY"), None)?;
-        let base_url = resolve_base_url(base_url, env("FLIBUSTA_BASE_URL"), DEFAULT_BASE_URL)?;
+        let config_path = crate::settings::explicit_config_path(&env);
+        Self::from_options_with_env_home_and_config(
+            cred,
+            library,
+            base_url,
+            proxy,
+            env,
+            home,
+            config_path.as_deref(),
+        )
+    }
+
+    /// Полная сборка с явным путём к `config.toml` (для тестов, setup, doctor).
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_options_with_env_home_and_config<E: Fn(&str) -> Option<String>>(
+        cred: Option<PathBuf>,
+        library: Option<PathBuf>,
+        base_url: Option<&str>,
+        proxy: Option<&str>,
+        env: E,
+        home: Option<PathBuf>,
+        config_path: Option<&Path>,
+    ) -> Result<Self, ConfigError> {
+        let file_config = match config_path {
+            Some(path) => crate::settings::load_file_config(path)?,
+            None => None,
+        };
+        let cfg_base = file_config.as_ref().and_then(|c| c.base_url.as_deref());
+        let cfg_proxy = file_config.as_ref().and_then(|c| c.proxy.as_deref());
+        let cfg_library = file_config.as_ref().and_then(|c| c.library.as_deref());
+
+        let env_base = env("FLIBUSTA_BASE_URL");
+        let env_proxy = env("FLIBUSTA_PROXY");
+        let env_library = env("FLIBUSTA_LIBRARY");
+
+        let sources = SettingSources {
+            base_url: layer_source(base_url.is_some(), env_base.as_deref(), cfg_base),
+            proxy: layer_source(proxy.is_some(), env_proxy.as_deref(), cfg_proxy),
+            library: layer_source(library.is_some(), env_library.as_deref(), cfg_library),
+        };
+        let base_url = resolve_base_url(base_url, env_base.clone(), cfg_base, DEFAULT_BASE_URL)?;
+        let resolved_proxy = resolve_proxy(proxy, env_proxy.clone(), cfg_proxy, None)?;
         // Loopback-зеркало (тесты, локальный прокси) не должно идти через egress-прокси.
         let proxy = if is_loopback_base(&base_url) {
             None
         } else {
             resolved_proxy
         };
+        let cred_explicit = cred.is_some();
+        let library_path = resolve_library(
+            library.clone(),
+            env_library.clone(),
+            cfg_library,
+            home.as_deref(),
+        );
         Ok(Self {
             cred: cred_path_with_home(cred, home.as_deref()),
-            library: library_dir_with_home(library.as_deref(), home.as_deref()),
+            cred_explicit,
+            library: library_path,
             base_url,
             proxy,
+            sources,
         })
+    }
+}
+
+fn layer_source(
+    cli_present: bool,
+    env_value: Option<&str>,
+    config_value: Option<&str>,
+) -> SettingSource {
+    if cli_present {
+        SettingSource::Cli
+    } else if env_value.is_some_and(|value| !value.trim().is_empty()) {
+        SettingSource::Env
+    } else if config_value.is_some() {
+        SettingSource::Config
+    } else {
+        SettingSource::Default
+    }
+}
+
+/// Безопасное представление прокси `схема://хост:порт` без логина/пароля,
+/// пути, query и fragment. Некорректный URL в вывод не повторяется.
+pub fn mask_proxy(raw: &str) -> String {
+    let Ok(url) = reqwest::Url::parse(raw.trim()) else {
+        return "прокси (некорректный URL)".to_string();
+    };
+    let Some(host) = url.host_str() else {
+        return "прокси (некорректный URL)".to_string();
+    };
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    match url.port() {
+        Some(port) => format!("{}://{}:{}", url.scheme(), host, port),
+        None => format!("{}://{}", url.scheme(), host),
     }
 }
 
@@ -188,23 +370,26 @@ pub fn normalize_proxy_url(raw: &str) -> Result<Option<String>, ConfigError> {
     Ok(Some(text))
 }
 
-/// Приоритет зеркала: CLI > env > дефолт, с нормализацией выбранного.
+/// Приоритет зеркала: CLI > env > `config.toml` > дефолт, с нормализацией выбранного.
 pub fn resolve_base_url(
     cli: Option<&str>,
     env: Option<String>,
+    config: Option<&str>,
     default: &str,
 ) -> Result<String, ConfigError> {
     let chosen = cli
         .map(str::to_string)
         .or_else(|| env.filter(|v| !v.trim().is_empty()))
+        .or_else(|| config.map(str::to_string))
         .unwrap_or_else(|| default.to_string());
     normalize_base_url(&chosen)
 }
 
-/// Приоритет прокси: CLI > env > fallback.
+/// Приоритет прокси: CLI > env > `config.toml` > fallback.
 pub fn resolve_proxy(
     cli: Option<&str>,
     env: Option<String>,
+    config: Option<&str>,
     fallback: Option<String>,
 ) -> Result<Option<String>, ConfigError> {
     if let Some(cli) = cli {
@@ -213,10 +398,33 @@ pub fn resolve_proxy(
     if let Some(env) = env.filter(|v| !v.trim().is_empty()) {
         return normalize_proxy_url(&env);
     }
+    if let Some(config) = config {
+        return normalize_proxy_url(config);
+    }
     match fallback {
         Some(value) => normalize_proxy_url(&value),
         None => Ok(None),
     }
+}
+
+/// Приоритет каталога библиотеки: CLI > `FLIBUSTA_LIBRARY` > `config.toml` > `~/Books`.
+pub fn resolve_library(
+    cli: Option<PathBuf>,
+    env: Option<String>,
+    config: Option<&str>,
+    home: Option<&Path>,
+) -> PathBuf {
+    if let Some(cli) = cli {
+        return cli;
+    }
+    if let Some(env) = env.filter(|value| !value.trim().is_empty()) {
+        return PathBuf::from(env);
+    }
+    if let Some(config) = config.filter(|value| !value.trim().is_empty()) {
+        return PathBuf::from(config);
+    }
+    home.map(|home| home.join("Books"))
+        .unwrap_or_else(|| PathBuf::from("Books"))
 }
 
 /// Разбор cred-файла формата `KEY=value` (по строке на пару).
@@ -383,20 +591,23 @@ mod tests {
         assert_eq!(cfg.proxy.as_deref(), Some("http://env-proxy:3128"));
         // Без CLI и env — дефолты резолверов.
         assert_eq!(
-            resolve_base_url(None, None, DEFAULT_BASE_URL).unwrap(),
+            resolve_base_url(None, None, None, DEFAULT_BASE_URL).unwrap(),
             DEFAULT_BASE_URL
         );
         assert_eq!(
-            resolve_proxy(None, None, Some("http://fallback:3128/".into())).unwrap(),
+            resolve_proxy(None, None, None, Some("http://fallback:3128/".into())).unwrap(),
             Some("http://fallback:3128".to_string())
         );
-        assert_eq!(resolve_proxy(None, Some("  ".into()), None).unwrap(), None);
+        assert_eq!(
+            resolve_proxy(None, Some("  ".into()), None, None).unwrap(),
+            None
+        );
     }
 
     #[test]
     fn proxy_value_never_appears_in_errors() {
         let secret = "http://user:SUPERSECRET@bad proxy url";
-        let error = resolve_proxy(Some(secret), None, None).unwrap_err();
+        let error = resolve_proxy(Some(secret), None, None, None).unwrap_err();
         assert!(!error.to_string().contains("SUPERSECRET"));
         assert!(!error.to_string().contains("user"));
         assert!(normalize_proxy_url("ftp://proxy:21").is_err());
@@ -416,5 +627,156 @@ mod tests {
         assert!(normalize_base_url("https://user:pass@flibusta.is").is_err());
         assert!(is_loopback_base("http://sub.localhost.:8080"));
         assert!(is_loopback_base("http://localhost.localdomain"));
+    }
+
+    fn write_config(dir: &Path, text: &str) -> PathBuf {
+        let path = dir.join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[test]
+    fn config_file_layer_sits_between_env_and_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(
+            dir.path(),
+            "base_url = \"https://config-mirror/\"\nproxy = \"socks5://config-proxy:1080\"\nlibrary = \"/config/Books\"\n",
+        );
+        let env_none = |_: &str| None;
+        let cfg = Config::from_options_with_env_home_and_config(
+            None,
+            None,
+            None,
+            None,
+            env_none,
+            Some(dir.path().to_path_buf()),
+            Some(&path),
+        )
+        .unwrap();
+        assert_eq!(cfg.base_url, "https://config-mirror");
+        assert_eq!(cfg.proxy.as_deref(), Some("socks5://config-proxy:1080"));
+        assert_eq!(cfg.library, Path::new("/config/Books"));
+        assert_eq!(cfg.sources.base_url, SettingSource::Config);
+        assert_eq!(cfg.sources.proxy, SettingSource::Config);
+        assert_eq!(cfg.sources.library, SettingSource::Config);
+
+        // env перекрывает config.toml.
+        let env = |key: &str| match key {
+            "FLIBUSTA_BASE_URL" => Some("https://env-mirror".to_string()),
+            "FLIBUSTA_PROXY" => Some("http://env-proxy:3128".to_string()),
+            "FLIBUSTA_LIBRARY" => Some("/env/Books".to_string()),
+            _ => None,
+        };
+        let cfg = Config::from_options_with_env_home_and_config(
+            None,
+            None,
+            None,
+            None,
+            env,
+            Some(dir.path().to_path_buf()),
+            Some(&path),
+        )
+        .unwrap();
+        assert_eq!(cfg.base_url, "https://env-mirror");
+        assert_eq!(cfg.proxy.as_deref(), Some("http://env-proxy:3128"));
+        assert_eq!(cfg.library, Path::new("/env/Books"));
+        assert_eq!(cfg.sources.base_url, SettingSource::Env);
+        assert_eq!(cfg.sources.proxy, SettingSource::Env);
+        assert_eq!(cfg.sources.library, SettingSource::Env);
+
+        // CLI перекрывает и env, и config.
+        let env = |key: &str| match key {
+            "FLIBUSTA_BASE_URL" => Some("https://env-mirror".to_string()),
+            "FLIBUSTA_PROXY" => Some("http://env-proxy:3128".to_string()),
+            "FLIBUSTA_LIBRARY" => Some("/env/Books".to_string()),
+            _ => None,
+        };
+        let cfg = Config::from_options_with_env_home_and_config(
+            None,
+            Some(PathBuf::from("/cli/Books")),
+            Some("https://cli-mirror"),
+            Some("http://cli-proxy:3128"),
+            env,
+            Some(dir.path().to_path_buf()),
+            Some(&path),
+        )
+        .unwrap();
+        assert_eq!(cfg.base_url, "https://cli-mirror");
+        assert_eq!(cfg.proxy.as_deref(), Some("http://cli-proxy:3128"));
+        assert_eq!(cfg.library, Path::new("/cli/Books"));
+        assert_eq!(cfg.sources.base_url, SettingSource::Cli);
+        assert_eq!(cfg.sources.proxy, SettingSource::Cli);
+        assert_eq!(cfg.sources.library, SettingSource::Cli);
+    }
+
+    #[test]
+    fn config_file_validation_reports_path_and_hides_proxy_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(dir.path(), "proxy = \"ftp://user:SUPERSECRET@bad:21\"\n");
+        let error = Config::from_options_with_env_home_and_config(
+            None,
+            None,
+            None,
+            None,
+            |_: &str| None,
+            Some(dir.path().to_path_buf()),
+            Some(&path),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("config.toml"), "{error}");
+        assert!(error.contains("proxy"), "{error}");
+        assert!(!error.contains("SUPERSECRET"), "{error}");
+
+        let path = write_config(dir.path(), "base_url = \"not a url\"\n");
+        let error = Config::from_options_with_env_home_and_config(
+            None,
+            None,
+            None,
+            None,
+            |_: &str| None,
+            Some(dir.path().to_path_buf()),
+            Some(&path),
+        )
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("config.toml"), "{error}");
+        assert!(error.contains("base_url"), "{error}");
+
+        let path = write_config(dir.path(), "library = \"\"\n");
+        assert!(Config::from_options_with_env_home_and_config(
+            None,
+            None,
+            None,
+            None,
+            |_: &str| None,
+            Some(dir.path().to_path_buf()),
+            Some(&path),
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn loopback_base_disables_config_proxy_and_cred_explicit_is_tracked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(
+            dir.path(),
+            "base_url = \"http://127.0.0.1:8080\"\nproxy = \"http://proxy:3128\"\n",
+        );
+        let cfg = Config::from_options_with_env_home_and_config(
+            Some(dir.path().join("explicit.cred")),
+            None,
+            None,
+            None,
+            |_: &str| None,
+            Some(dir.path().to_path_buf()),
+            Some(&path),
+        )
+        .unwrap();
+        assert!(cfg.cred_explicit);
+        assert_eq!(cfg.proxy, None);
+        assert_eq!(cfg.base_url, "http://127.0.0.1:8080");
     }
 }

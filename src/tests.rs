@@ -1287,6 +1287,55 @@ async fn empty_env_base_url_does_not_override_explicit_base_in_run_with() {
     assert!(std::fs::read_to_string(&saved).unwrap().contains("Book 42"));
 }
 
+#[tokio::test]
+async fn config_base_url_and_library_are_used_by_normal_run() {
+    if std::env::var_os("FLIBUSTA_TEST_ISOLATED_ENV").is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.toml");
+        run_with_isolated_env(
+            "tests::config_base_url_and_library_are_used_by_normal_run",
+            &[("FLIBUSTA_CONFIG", config.to_str().unwrap())],
+        );
+        return;
+    }
+
+    let mirror = Mirror::start(Login::Accepted).await;
+    let config_path = std::env::var("FLIBUSTA_CONFIG").unwrap();
+    let config_path = std::path::PathBuf::from(config_path);
+    let dir = config_path.parent().unwrap();
+    let library = dir.join("Books");
+    let cred = credentials(dir);
+    std::fs::write(
+        &config_path,
+        format!(
+            "base_url = \"{}\"\nlibrary = \"{}\"\n",
+            mirror.base,
+            library.display()
+        ),
+    )
+    .unwrap();
+    let cli = Cli::parse_from([
+        "flibusta-rs",
+        "--cred",
+        cred.to_str().unwrap(),
+        "--report",
+        "json",
+        "42",
+    ]);
+    let code = tokio::time::timeout(Duration::from_secs(8), crate::run(cli))
+        .await
+        .expect("normal run timed out")
+        .unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(mirror.logins(), 1);
+    assert_eq!(mirror.downloads(), 1);
+    let saved = library.join("Test — Same title [flibusta-42].fb2");
+    assert!(
+        saved.is_file(),
+        "книга не сохранена в library из config.toml"
+    );
+}
+
 fn bomless_utf16_fb2(title: &str, little_endian: bool) -> Vec<u8> {
     let xml = format!(
         "<FictionBook><description><title-info><book-title>{title}</book-title></title-info></description><body><p>ok</p></body></FictionBook>"

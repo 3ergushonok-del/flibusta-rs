@@ -1,6 +1,6 @@
 //! Command-line interface.
 
-use clap::Parser;
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 /// Пакетный загрузчик книг с зеркала Флибусты.
@@ -8,8 +8,16 @@ use std::path::PathBuf;
 /// Одна сессия на весь пакет, ретраи с экспоненциальной паузой,
 /// раздельные таймауты, проверка целостности и JSON-отчёт.
 #[derive(Debug, Parser)]
-#[command(name = "flibusta-rs", version, about)]
+#[command(
+    name = "flibusta-rs",
+    version,
+    about,
+    subcommand_precedence_over_arg = true
+)]
 pub struct Cli {
+    #[command(subcommand)]
+    pub command: Option<Command>,
+
     /// Запросы: id книги, название, имя автора или название цикла.
     /// Необязательны при `--from-report` и `--check` (валидируется в runtime).
     #[arg(value_name = "QUERY")]
@@ -85,6 +93,74 @@ pub struct Cli {
     /// из --from-report (все id) или из всех файлов целевой папки
     #[arg(long)]
     pub check: bool,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum Command {
+    /// Мастер первичной настройки: логин, пароль, зеркало, прокси и папка библиотеки
+    Setup(SetupArgs),
+    /// Самодиагностика: конфиг, зеркало/прокси, авторизация и запись в библиотеку
+    Doctor(DoctorArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SetupArgs {
+    /// Логин Флибусты
+    #[arg(long, value_name = "LOGIN")]
+    pub username: Option<String>,
+
+    /// Прочитать пароль из stdin (первая строка, без запроса с терминала)
+    #[arg(long)]
+    pub password_stdin: bool,
+
+    /// Базовый URL зеркала (по умолчанию — текущий или https://flibusta.is)
+    #[arg(long, value_name = "URL")]
+    pub base_url: Option<String>,
+
+    /// URL прокси (http/https/socks5/socks5h; пустая строка отключает прокси)
+    #[arg(long, value_name = "URL")]
+    pub proxy: Option<String>,
+
+    /// Каталог библиотеки
+    #[arg(long, value_name = "DIR")]
+    pub library: Option<PathBuf>,
+
+    /// Сохранить настройки без сетевой проверки зеркала и входа
+    #[arg(long)]
+    pub no_verify: bool,
+
+    /// Куда сохранить пароль: keyring (по умолчанию) или file (~/.flibusta.cred)
+    #[arg(long, value_enum, value_name = "STORE")]
+    pub credential_store: Option<CredentialStoreKind>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct DoctorArgs {
+    /// Вывести отчёт в JSON
+    #[arg(long)]
+    pub json: bool,
+
+    /// Файл с учётными данными (переопределяет keyring и ~/.flibusta.cred)
+    #[arg(long, value_name = "FILE")]
+    pub cred: Option<PathBuf>,
+
+    /// Базовый URL зеркала (переопределяет env и config.toml)
+    #[arg(long, value_name = "URL")]
+    pub base_url: Option<String>,
+
+    /// URL прокси (переопределяет env и config.toml)
+    #[arg(long, value_name = "URL")]
+    pub proxy: Option<String>,
+
+    /// Каталог библиотеки (переопределяет env и config.toml)
+    #[arg(long, value_name = "DIR")]
+    pub library: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CredentialStoreKind {
+    Keyring,
+    File,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -209,5 +285,70 @@ mod tests {
         assert!(Cli::try_parse_from(["flibusta-rs", "--check"]).is_ok());
         assert!(Cli::try_parse_from(["flibusta-rs", "--from-report", "r.jsonl"]).is_ok());
         assert!(Cli::try_parse_from(["flibusta-rs", "--from-report-all"]).is_err());
+    }
+
+    #[test]
+    fn parses_setup_and_doctor_subcommands() {
+        let cli = Cli::try_parse_from([
+            "flibusta-rs",
+            "setup",
+            "--username",
+            "alice",
+            "--password-stdin",
+            "--library",
+            "/tmp/Books",
+            "--no-verify",
+            "--credential-store",
+            "file",
+        ])
+        .unwrap();
+        let Some(Command::Setup(args)) = cli.command else {
+            panic!("expected setup subcommand");
+        };
+        assert_eq!(args.username.as_deref(), Some("alice"));
+        assert!(args.password_stdin);
+        assert!(args.no_verify);
+        assert_eq!(args.credential_store, Some(CredentialStoreKind::File));
+        assert_eq!(
+            args.library.as_deref(),
+            Some(std::path::Path::new("/tmp/Books"))
+        );
+
+        let cli = Cli::try_parse_from([
+            "flibusta-rs",
+            "doctor",
+            "--json",
+            "--cred",
+            "/tmp/c.cred",
+            "--proxy",
+            "socks5://127.0.0.1:1080",
+        ])
+        .unwrap();
+        let Some(Command::Doctor(args)) = cli.command else {
+            panic!("expected doctor subcommand");
+        };
+        assert!(args.json);
+        assert_eq!(
+            args.cred.as_deref(),
+            Some(std::path::Path::new("/tmp/c.cred"))
+        );
+        assert_eq!(args.proxy.as_deref(), Some("socks5://127.0.0.1:1080"));
+
+        // Обычные позиционные запросы и старые флаги не изменились.
+        let cli = Cli::try_parse_from([
+            "flibusta-rs",
+            "--title",
+            "--library",
+            "/tmp/Books",
+            "526549",
+        ])
+        .unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.books, vec!["526549"]);
+
+        // Документированный способ скачать книгу с названием-подкомандой.
+        let cli = Cli::try_parse_from(["flibusta-rs", "--title", "--", "doctor"]).unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.books, vec!["doctor"]);
     }
 }

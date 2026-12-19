@@ -19,6 +19,7 @@ use crate::{
     check,
     cli::{Cli, ReportFormat},
     config::{self, Config, ConfigError},
+    credentials::{self, CredentialStore, KeyringStore},
     fetch::{self, Fetcher},
     manifest,
     report::{self, BookReport, ErrorKind, PlanBook, QueryFailure, Summary},
@@ -48,6 +49,7 @@ pub(crate) fn fatal(
     message: String,
 ) -> io::Result<ExitCode> {
     eprintln!("{message}");
+    emit_hint(kind);
     if format == ReportFormat::Json {
         serde_json::to_writer_pretty(
             &mut *output,
@@ -78,14 +80,56 @@ enum CredCache {
     Failed { message: String, missing: bool },
 }
 
-fn load_creds_once<'a>(cache: &'a mut Option<CredCache>, path: &Path) -> &'a CredCache {
-    cache.get_or_insert_with(|| match config::load_creds(path) {
-        Ok(creds) => CredCache::Loaded(creds),
-        Err(error) => CredCache::Failed {
-            message: format!("ошибка конфигурации: {error}"),
-            missing: matches!(error, ConfigError::CredMissing(_)),
-        },
+fn load_creds_once<'a>(
+    cache: &'a mut Option<CredCache>,
+    cfg: &Config,
+    keyring: &dyn CredentialStore,
+) -> &'a CredCache {
+    cache.get_or_insert_with(|| {
+        let explicit = cfg.cred_explicit.then_some(cfg.cred.as_path());
+        match credentials::load_credentials(explicit, &cfg.cred, keyring) {
+            Ok(loaded) => CredCache::Loaded(loaded.into_pair()),
+            Err(error) => CredCache::Failed {
+                message: format!("ошибка конфигурации: {error}"),
+                missing: error.is_missing(),
+            },
+        }
     })
+}
+
+/// Одна конкретная подсказка для типовой ошибки (в stderr, без изменения
+/// машинного `error_kind` и формата JSON/JSONL-отчётов).
+pub(crate) fn error_hint(kind: ErrorKind) -> Option<&'static str> {
+    match kind {
+        ErrorKind::Network => Some(
+            "проверьте доступность зеркала (DNS/сеть): укажите прокси (--proxy) или другое зеркало (--base-url)",
+        ),
+        ErrorKind::Cloudflare => Some(
+            "зеркало закрыто Cloudflare/защитой: попробуйте рабочий прокси (--proxy) или другое зеркало (--base-url)",
+        ),
+        ErrorKind::Login => Some(
+            "проверьте логин и пароль: выполните flibusta-rs setup или укажите файл через --cred <FILE>",
+        ),
+        ErrorKind::Storage => Some(
+            "проверьте путь библиотеки и права на запись (--library)",
+        ),
+        ErrorKind::Status | ErrorKind::Validation | ErrorKind::Other => None,
+    }
+}
+
+pub(crate) fn emit_hint(kind: ErrorKind) {
+    if let Some(hint) = error_hint(kind) {
+        eprintln!("подсказка: {hint}");
+    }
+}
+
+fn emit_hint_once(kind: ErrorKind, seen: &mut Vec<ErrorKind>) {
+    if let Some(hint) = error_hint(kind) {
+        if !seen.contains(&kind) {
+            seen.push(kind);
+            eprintln!("подсказка: {hint}");
+        }
+    }
 }
 
 fn build_session(
@@ -109,6 +153,7 @@ pub(crate) async fn run_with_transport(
     base: &str,
     transport: Option<Arc<dyn Transport>>,
     output: &mut impl Write,
+    base_is_explicit: bool,
 ) -> io::Result<ExitCode> {
     let intent = if cli.author {
         Intent::Author
@@ -176,7 +221,17 @@ pub(crate) async fn run_with_transport(
 
     // Аудит --check полностью оффлайновый: не валидируем URL и прокси.
     if cli.check {
-        let library = config::library_dir(cli.library.as_deref());
+        let library = match config::library_dir_configured(cli.library.as_deref()) {
+            Ok(library) => library,
+            Err(error) => {
+                return fatal(
+                    output,
+                    cli.report,
+                    ErrorKind::Validation,
+                    format!("ошибка конфигурации: {error}"),
+                );
+            }
+        };
         return check::run_check(&library, &cli, &manifest_ids, output);
     }
 
@@ -207,7 +262,7 @@ pub(crate) async fn run_with_transport(
             .ok()
             .is_some_and(|v| !v.trim().is_empty());
     let mut deferred_base_error: Option<ConfigError> = None;
-    if !has_explicit_base {
+    if !has_explicit_base && base_is_explicit {
         match config::normalize_base_url(base) {
             Ok(normalized) => cfg.base_url = normalized,
             Err(error) => deferred_base_error = Some(error),
@@ -244,6 +299,8 @@ pub(crate) async fn run_with_transport(
         .collect::<Vec<_>>();
 
     let timeouts = Timeouts::default();
+    let keyring = KeyringStore;
+    let mut hinted_kinds: Vec<ErrorKind> = Vec::new();
     let mut session = None;
     let mut planned = Vec::new();
     let mut seen = HashSet::new();
@@ -281,7 +338,7 @@ pub(crate) async fn run_with_transport(
                 }
                 if !resolve_login_tried {
                     resolve_login_tried = true;
-                    match load_creds_once(&mut cached_creds, &cfg.cred) {
+                    match load_creds_once(&mut cached_creds, &cfg, &keyring) {
                         CredCache::Loaded(creds) => {
                             let client = session.as_ref().expect("session just initialized");
                             if let Err(error) = client.refresh(0, creds).await {
@@ -338,6 +395,7 @@ pub(crate) async fn run_with_transport(
             Err(error) => error,
         };
         eprintln!("не удалось разрешить запрос «{raw}»: {error}");
+        emit_hint_once(kind, &mut hinted_kinds);
         query_errors.push(QueryFailure::new(raw.clone(), error, kind));
     }
 
@@ -448,13 +506,23 @@ pub(crate) async fn run_with_transport(
     let downloads = if let Some(session) = session.as_ref().filter(|_| needs_download) {
         // Сбрасываем кэш сбоя логина, если он возник на фазе поиска.
         session.clear_refresh_error();
-        Some(start_downloads(session, &cfg, &mut cached_creds, transport.as_ref()).await)
+        Some(
+            start_downloads(
+                session,
+                &cfg,
+                &mut cached_creds,
+                transport.as_ref(),
+                &keyring,
+            )
+            .await,
+        )
     } else {
         None
     };
     let fatal_error = matches!(downloads, Some(Err(_)));
     if let Some(Err(error)) = &downloads {
         eprintln!("{}", error.0);
+        emit_hint(error.1);
     }
 
     let concurrency = cli.jobs.min(planned.len());
@@ -523,6 +591,9 @@ pub(crate) async fn run_with_transport(
         if cli.report == ReportFormat::Jsonl {
             report::emit_line(output, &book)?;
         }
+        if let Some(kind) = book.error_kind {
+            emit_hint_once(kind, &mut hinted_kinds);
+        }
         books.push(book);
     }
 
@@ -540,8 +611,9 @@ async fn start_downloads(
     cfg: &Config,
     cached_creds: &mut Option<CredCache>,
     transport: Option<&Arc<dyn Transport>>,
+    keyring: &dyn CredentialStore,
 ) -> Result<((String, String), Fetcher), (String, ErrorKind)> {
-    let creds = match load_creds_once(cached_creds, &cfg.cred) {
+    let creds = match load_creds_once(cached_creds, cfg, keyring) {
         CredCache::Loaded(creds) => creds.clone(),
         CredCache::Failed { message, .. } => return Err((message.clone(), ErrorKind::Login)),
     };
@@ -1094,6 +1166,7 @@ mod tests {
             "http://mock.local/",
             Some(Arc::new(transport)),
             &mut out,
+            true,
         )
         .await
         .unwrap();
@@ -1116,7 +1189,7 @@ mod tests {
         ]);
         cli.jobs = 65;
         let mut out = Vec::new();
-        let code = run_with_transport(cli, "http://mock.local", None, &mut out)
+        let code = run_with_transport(cli, "http://mock.local", None, &mut out, true)
             .await
             .unwrap();
         assert_eq!(code, 2);
@@ -1133,7 +1206,7 @@ mod tests {
         ]);
         cli.max_books = 10_001;
         out.clear();
-        let code = run_with_transport(cli, "http://mock.local", None, &mut out)
+        let code = run_with_transport(cli, "http://mock.local", None, &mut out, true)
             .await
             .unwrap();
         assert_eq!(code, 2);
@@ -1163,6 +1236,7 @@ mod tests {
             "http://mock.local",
             Some(Arc::new(transport)),
             &mut out,
+            true,
         )
         .await
         .unwrap();
@@ -1334,5 +1408,31 @@ mod tests {
         let (guard2, waited2) = waiter.await.unwrap().unwrap();
         assert!(waited2);
         drop(guard2);
+    }
+
+    #[test]
+    fn typical_errors_have_hints_and_keep_machine_report_shape() {
+        for (kind, needle) in [
+            (ErrorKind::Network, "--proxy"),
+            (ErrorKind::Cloudflare, "Cloudflare"),
+            (ErrorKind::Login, "setup"),
+            (ErrorKind::Storage, "--library"),
+        ] {
+            let hint = error_hint(kind).expect("hint for typical error");
+            assert!(hint.contains(needle), "{kind:?}: {hint}");
+        }
+        assert!(error_hint(ErrorKind::Validation).is_none());
+        assert!(error_hint(ErrorKind::Status).is_none());
+
+        let failed = report::BookReport::failed_with_kind(
+            7,
+            "заблокировано".into(),
+            ErrorKind::Cloudflare,
+            2,
+        );
+        let value: serde_json::Value = serde_json::to_value(&failed).unwrap();
+        assert_eq!(value["error_kind"], "cloudflare");
+        assert_eq!(value["error"], "заблокировано");
+        assert!(value.get("hint").is_none(), "отчёт не меняет схему");
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "flibusta-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Batch book downloader for the Flibusta mirror: one session per batch, retries with backoff, split timeouts, integrity checks, JSON report"
@@ -29,6 +29,10 @@ encoding_rs = "0.8"
 encoding_rs_io = "0.1"
 async-trait = "0.1"
 sha2 = "0.10"
+directories = "6"
+toml = "1"
+keyring = "4"
+rpassword = "7"
 
 [dev-dependencies]
 tokio = { version = "1.40", features = ["net"] }
