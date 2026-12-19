@@ -181,6 +181,8 @@ impl CredentialStore for FileStore {
                 );
             }
         }
+        #[cfg(not(unix))]
+        let _ = meta;
         let text = fs::read_to_string(&self.path).map_err(|source| CredentialError::Io {
             path: path_text.clone(),
             source,
