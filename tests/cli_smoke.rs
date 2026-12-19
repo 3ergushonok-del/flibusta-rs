@@ -241,6 +241,9 @@ impl Drop for LocalMirror {
 }
 
 fn handle_connection(mut stream: TcpStream) -> std::io::Result<()> {
+    // На Windows принятый сокет может унаследовать nonblocking от listener;
+    // без явного blocking-режима чтение запроса иногда падает с WouldBlock.
+    stream.set_nonblocking(false)?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut buffer = [0u8; 8192];
     let mut request = Vec::new();
