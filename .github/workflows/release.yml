@@ -136,7 +136,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: asset-${{ matrix.target }}
-          path: dist/*
+          path: dist/*.${{ matrix.archive }}
           if-no-files-found: error
 
   assets:
@@ -158,11 +158,13 @@ jobs:
           set -euo pipefail
           cd dist
           ls -la
-          if [[ "$(ls -1 | wc -l)" -ne 4 ]]; then
-            echo "::error::ожидались 4 архива платформ"
+          shopt -s nullglob
+          FILES=(*.tar.gz *.zip)
+          if [[ "${#FILES[@]}" -ne 4 ]]; then
+            echo "::error::ожидались 4 архива платформ, найдено ${#FILES[@]}"
             exit 1
           fi
-          sha256sum * | sort -k2 > SHA256SUMS
+          sha256sum "${FILES[@]}" | sort -k2 > SHA256SUMS
           cat SHA256SUMS
       - name: Upload release assets with checksums
         uses: actions/upload-artifact@v4
