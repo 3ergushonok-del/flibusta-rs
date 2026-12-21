@@ -3,12 +3,20 @@
 use std::{
     collections::HashMap,
     fs::{self, File, OpenOptions},
-    io::{self, Seek},
+    io::{self, Read, Seek, Write},
     path::{Component, Path, PathBuf},
+    thread,
+    time::Duration,
 };
 
 use fs2::FileExt;
 use tempfile::NamedTempFile;
+
+const DEFAULT_MAX_LABEL_BYTES: usize = 210;
+const MAX_WINDOWS_PATH_UTF16: usize = 259;
+const COPY_BUFFER_BYTES: usize = 128 * 1024;
+const PERSIST_RETRY_DELAYS_MS: [u64; 3] = [150, 400, 1000];
+const MAX_COLLISION_RETRIES: usize = 3;
 
 /// Заменяет символы, недопустимые в именах файлов.
 pub fn sanitize(part: &str) -> String {
@@ -48,6 +56,37 @@ pub fn file_name_for(
     title: &str,
     sequence: Option<&(String, Option<u32>)>,
 ) -> String {
+    let label = build_label(id, author, title, sequence);
+    let end = truncate_utf8_and_utf16(&label, DEFAULT_MAX_LABEL_BYTES, usize::MAX);
+    format!("{} [flibusta-{id}].fb2", label[..end].trim_end())
+}
+
+/// Как [`file_name_for`], но на Windows дополнительно усекает `label` по границе
+/// UTF-8 с учётом длины `dir`, чтобы итоговый путь укладывался в `MAX_PATH` (260).
+/// Если даже короткое имя `book-<id> [flibusta-<id>].fb2` не помещается — ошибка.
+#[allow(dead_code)]
+pub fn file_name_in_dir(
+    dir: &Path,
+    id: u64,
+    author: &str,
+    title: &str,
+    sequence: Option<&(String, Option<u32>)>,
+) -> io::Result<String> {
+    let label = build_label(id, author, title, sequence);
+    let max_utf16 = if cfg!(windows) {
+        Some(MAX_WINDOWS_PATH_UTF16)
+    } else {
+        None
+    };
+    file_name_for_path_limit(dir, id, &label, max_utf16)
+}
+
+fn build_label(
+    id: u64,
+    author: &str,
+    title: &str,
+    sequence: Option<&(String, Option<u32>)>,
+) -> String {
     let author = sanitize(author);
     let title = sanitize(title);
     let mut label = match (author.is_empty(), title.is_empty()) {
@@ -73,11 +112,79 @@ pub fn file_name_for(
     if label.is_empty() {
         label = format!("book-{id}");
     }
-    let mut end = label.len().min(210);
-    while !label.is_char_boundary(end) {
-        end -= 1;
+    label
+}
+
+fn truncate_utf8_and_utf16(text: &str, max_utf8_bytes: usize, max_utf16_units: usize) -> usize {
+    let mut utf8 = 0usize;
+    let mut utf16 = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let next_utf8 = utf8 + ch.len_utf8();
+        let next_utf16 = utf16 + ch.len_utf16();
+        if next_utf8 > max_utf8_bytes || next_utf16 > max_utf16_units {
+            return idx;
+        }
+        utf8 = next_utf8;
+        utf16 = next_utf16;
     }
-    format!("{} [flibusta-{id}].fb2", label[..end].trim_end())
+    text.len()
+}
+
+fn path_too_long_error(dir: &Path) -> io::Error {
+    #[cfg(windows)]
+    {
+        let _ = dir;
+        io::Error::from_raw_os_error(206)
+    }
+    #[cfg(not(windows))]
+    {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "путь превышает ограничение Windows MAX_PATH (260 символов): {}",
+                dir.display()
+            ),
+        )
+    }
+}
+
+fn file_name_for_path_limit(
+    dir: &Path,
+    id: u64,
+    label: &str,
+    max_path_utf16: Option<usize>,
+) -> io::Result<String> {
+    let suffix = format!(" [flibusta-{id}].fb2");
+    let suffix_utf16 = suffix.encode_utf16().count();
+    let max_label_utf16 = match max_path_utf16 {
+        Some(limit) => {
+            let dir_str = dir.to_string_lossy();
+            if dir_str.starts_with(r"\\?\") {
+                usize::MAX
+            } else {
+                let sep = usize::from(!dir_str.ends_with(['\\', '/']));
+                let dir_utf16 = dir_str.encode_utf16().count().saturating_add(sep);
+                let max_name_utf16 = limit.saturating_sub(dir_utf16);
+                if max_name_utf16 <= suffix_utf16 {
+                    return Err(path_too_long_error(dir));
+                }
+                max_name_utf16 - suffix_utf16
+            }
+        }
+        None => usize::MAX,
+    };
+
+    let end = truncate_utf8_and_utf16(label, DEFAULT_MAX_LABEL_BYTES, max_label_utf16);
+    let trimmed = label[..end].trim_end();
+    if !trimmed.is_empty() {
+        return Ok(format!("{trimmed}{suffix}"));
+    }
+    let fallback = format!("book-{id}");
+    if fallback.encode_utf16().count() <= max_label_utf16 {
+        Ok(format!("{fallback}{suffix}"))
+    } else {
+        Err(path_too_long_error(dir))
+    }
 }
 
 fn is_windows_reserved(name: &str) -> bool {
@@ -212,8 +319,7 @@ fn book_preference_cmp(a: &StoredBook, b: &StoredBook) -> std::cmp::Ordering {
 
 fn dedup_stored_books(mut entries: Vec<(u64, StoredBook)>) -> Vec<(u64, StoredBook)> {
     entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| book_preference_cmp(&a.1, &b.1)));
-    let mut seen = std::collections::HashSet::new();
-    entries.retain(|(id, _)| seen.insert(*id));
+    entries.dedup_by_key(|(id, _)| *id);
     entries
 }
 
@@ -272,12 +378,36 @@ fn collect_books(dir: &Path, out: &mut Vec<(u64, StoredBook)>, depth: usize) -> 
 }
 
 /// Предпочитаемая книга с данным id в папке — непустая и первая по пути.
+/// Фильтрация по `book_id` выполняется до `symlink_metadata`, чтобы не делать
+/// лишних `stat` на остальных файлах библиотеки.
 pub fn find_existing(dir: &Path, id: u64) -> io::Result<Option<StoredBook>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     let mut best: Option<StoredBook> = None;
-    for (stored_id, book) in stored_books(dir)? {
+    for entry in entries {
+        let entry = entry?;
+        let Some(stored_id) = entry.file_name().to_str().and_then(book_id) else {
+            continue;
+        };
         if stored_id != id {
             continue;
         }
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let book = StoredBook {
+            path,
+            bytes: meta.len(),
+        };
         if best
             .as_ref()
             .is_none_or(|current| book_preference_cmp(&book, current).is_lt())
@@ -323,7 +453,7 @@ pub fn save_indexed(
     save_inner(dir, id, name, book, force, Some(index), false).map(|(outcome, _)| outcome)
 }
 
-/// Как [`save_indexed`], но дополнительно вычисляет SHA-256 за тот же проход `io::copy`.
+/// Как [`save_indexed`], но дополнительно вычисляет SHA-256 за тот же проход копирования.
 pub fn save_indexed_with_sha256(
     dir: &Path,
     id: u64,
@@ -333,6 +463,24 @@ pub fn save_indexed_with_sha256(
     index: &std::sync::Mutex<HashMap<u64, StoredBook>>,
 ) -> io::Result<(WriteOutcome, Option<String>)> {
     save_inner(dir, id, name, book, force, Some(index), true)
+}
+
+/// Публикует уже подготовленный в `dir` временный файл (например, распакованный
+/// из ZIP через `validate::extract_book_in`) без дополнительного копирования.
+#[allow(dead_code, clippy::too_many_arguments)]
+pub fn save_staged_indexed_with_sha256(
+    dir: &Path,
+    id: u64,
+    name: &str,
+    temporary: NamedTempFile,
+    bytes: u64,
+    sha256: Option<String>,
+    force: bool,
+    index: &std::sync::Mutex<HashMap<u64, StoredBook>>,
+) -> io::Result<(WriteOutcome, Option<String>)> {
+    validate_file_name(name)?;
+    temporary.as_file().sync_all()?;
+    publish_staged(dir, id, name, temporary, bytes, sha256, force, Some(index))
 }
 
 fn validate_file_name(name: &str) -> io::Result<()> {
@@ -393,7 +541,7 @@ impl<W: io::Write> io::Write for HashingWriter<W> {
     }
 }
 
-fn format_sha256_hex(hasher: sha2::Sha256) -> String {
+pub(crate) fn format_sha256_hex(hasher: sha2::Sha256) -> String {
     use sha2::Digest;
     use std::fmt::Write;
     let digest = hasher.finalize();
@@ -402,6 +550,195 @@ fn format_sha256_hex(hasher: sha2::Sha256) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+fn copy_buffered(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<u64> {
+    let mut buf = vec![0u8; COPY_BUFFER_BYTES];
+    let mut total = 0u64;
+    loop {
+        let read = reader.read(&mut buf)?;
+        if read == 0 {
+            return Ok(total);
+        }
+        writer.write_all(&buf[..read])?;
+        total += read as u64;
+    }
+}
+
+fn is_windows_file_locked(err: &io::Error) -> bool {
+    cfg!(windows) && matches!(err.raw_os_error(), Some(32 | 33))
+}
+
+enum IndexCheck {
+    Exists(StoredBook),
+    Replace(PathBuf),
+    Miss,
+}
+
+fn check_index_hint(
+    index: Option<&std::sync::Mutex<HashMap<u64, StoredBook>>>,
+    id: u64,
+    force: bool,
+) -> IndexCheck {
+    let Some(index) = index else {
+        return IndexCheck::Miss;
+    };
+    let hint = index
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(&id)
+        .cloned();
+    let Some(hint) = hint else {
+        return IndexCheck::Miss;
+    };
+    match fs::symlink_metadata(&hint.path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
+            let existing = StoredBook {
+                path: hint.path.clone(),
+                bytes: meta.len(),
+            };
+            if existing.bytes == 0 {
+                // Файл усечён до 0 байт: очищаем индекс и возвращаем Miss, чтобы
+                // find_existing мог предпочесть другую непустую копию того же id.
+                update_index(Some(index), id, None);
+                return IndexCheck::Miss;
+            }
+            if existing.bytes != hint.bytes {
+                update_index(Some(index), id, Some(existing.clone()));
+            }
+            if !force {
+                IndexCheck::Exists(existing)
+            } else {
+                IndexCheck::Replace(existing.path)
+            }
+        }
+        _ => {
+            update_index(Some(index), id, None);
+            IndexCheck::Miss
+        }
+    }
+}
+
+enum PersistOutcome {
+    Written,
+    Exists(StoredBook),
+}
+
+fn persist_with_retry<F>(
+    dir: &Path,
+    id: u64,
+    mut temporary: NamedTempFile,
+    dest: &mut PathBuf,
+    replace: &mut bool,
+    index: Option<&std::sync::Mutex<HashMap<u64, StoredBook>>>,
+    mut sleep_fn: F,
+) -> io::Result<PersistOutcome>
+where
+    F: FnMut(Duration),
+{
+    let mut lock_retries = 0usize;
+    let mut collision_retries = 0usize;
+    loop {
+        let result = if *replace {
+            temporary.persist(&*dest)
+        } else {
+            temporary.persist_noclobber(&*dest)
+        };
+        match result {
+            Ok(_) => return Ok(PersistOutcome::Written),
+            Err(err) => {
+                if is_windows_file_locked(&err.error)
+                    && lock_retries < PERSIST_RETRY_DELAYS_MS.len()
+                {
+                    let delay = Duration::from_millis(PERSIST_RETRY_DELAYS_MS[lock_retries]);
+                    lock_retries += 1;
+                    temporary = err.file;
+                    sleep_fn(delay);
+                    continue;
+                }
+                if !*replace
+                    && err.error.kind() == io::ErrorKind::AlreadyExists
+                    && collision_retries < MAX_COLLISION_RETRIES
+                {
+                    collision_retries += 1;
+                    temporary = err.file;
+                    if let Some(existing) = find_existing(dir, id)? {
+                        if existing.bytes > 0 {
+                            update_index(index, id, Some(existing.clone()));
+                            return Ok(PersistOutcome::Exists(existing));
+                        }
+                        *dest = existing.path;
+                        *replace = true;
+                        continue;
+                    }
+                    return Err(err.error);
+                }
+                return Err(err.error);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_staged(
+    dir: &Path,
+    id: u64,
+    name: &str,
+    temporary: NamedTempFile,
+    bytes: u64,
+    sha256: Option<String>,
+    force: bool,
+    index: Option<&std::sync::Mutex<HashMap<u64, StoredBook>>>,
+) -> io::Result<(WriteOutcome, Option<String>)> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".flibusta.lock"))?;
+    FileExt::lock_exclusive(&lock)?;
+
+    let mut dest = dir.join(name);
+    let mut replace = force;
+    let mut resolved_existing = false;
+
+    match check_index_hint(index, id, force) {
+        IndexCheck::Exists(existing) => return Ok((WriteOutcome::Exists(existing), None)),
+        IndexCheck::Replace(existing_path) => {
+            dest = existing_path;
+            replace = true;
+            resolved_existing = true;
+        }
+        IndexCheck::Miss => {}
+    }
+
+    if !resolved_existing {
+        if let Some(existing) = find_existing(dir, id)? {
+            if !force && existing.bytes > 0 {
+                update_index(index, id, Some(existing.clone()));
+                return Ok((WriteOutcome::Exists(existing), None));
+            }
+            dest = existing.path;
+            replace = true;
+        }
+    }
+
+    match persist_with_retry(
+        dir,
+        id,
+        temporary,
+        &mut dest,
+        &mut replace,
+        index,
+        thread::sleep,
+    )? {
+        PersistOutcome::Written => {
+            let stored = StoredBook { path: dest, bytes };
+            update_index(index, id, Some(stored.clone()));
+            sync_dir(dir);
+            Ok((WriteOutcome::Written(stored), sha256))
+        }
+        PersistOutcome::Exists(existing) => Ok((WriteOutcome::Exists(existing), None)),
+    }
 }
 
 fn save_inner(
@@ -416,85 +753,33 @@ fn save_inner(
     validate_file_name(name)?;
     fs::create_dir_all(dir)?;
 
-    let lock = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(dir.join(".flibusta.lock"))?;
-    FileExt::lock_exclusive(&lock)?;
-
-    let mut dest = dir.join(name);
-    let mut replace = force;
-    let mut resolved_existing = false;
-
-    // Индексная подсказка: один stat вместо скана всей папки.
-    if let Some(index) = index {
-        let hint = index
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&id)
-            .cloned();
-        if let Some(hint) = hint {
-            match fs::symlink_metadata(&hint.path) {
-                Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {
-                    let existing = StoredBook {
-                        path: hint.path.clone(),
-                        bytes: meta.len(),
-                    };
-                    if existing.bytes != hint.bytes {
-                        update_index(Some(index), id, Some(existing.clone()));
-                    }
-                    if !force && existing.bytes > 0 {
-                        return Ok((WriteOutcome::Exists(existing), None));
-                    }
-                    dest = existing.path;
-                    replace = true;
-                    resolved_existing = true;
-                }
-                _ => {
-                    update_index(Some(index), id, None);
-                }
-            }
+    // Быстрая проверка индекса до создания и копирования temp-файла.
+    // Авторитетная проверка повторяется под `.flibusta.lock` в `publish_staged`.
+    if !force {
+        if let IndexCheck::Exists(existing) = check_index_hint(index, id, false) {
+            return Ok((WriteOutcome::Exists(existing), None));
         }
     }
 
-    if !resolved_existing {
-        if let Some(existing) = find_existing(dir, id)? {
-            if !force && existing.bytes > 0 {
-                update_index(index, id, Some(existing.clone()));
-                return Ok((WriteOutcome::Exists(existing), None));
-            }
-            dest = existing.path;
-            replace = true;
-        }
-    }
-
-    // Проверка существования уже выполнена: создаём и синхронизируем временный файл.
+    // Тяжёлая фаза (temp-файл, копирование буфером 128 КБ, SHA-256 и sync_all)
+    // выполняется БЕЗ удержания глобального `.flibusta.lock`.
     let mut temporary = temporary_file_in(dir)?;
     book.rewind()?;
     let mut writer = HashingWriter {
         inner: temporary.as_file_mut(),
         hasher: compute_sha256.then(<sha2::Sha256 as sha2::Digest>::new),
     };
-    let bytes = io::copy(book, &mut writer)?;
+    let bytes = copy_buffered(book, &mut writer)?;
     let sha256 = writer.hasher.take().map(format_sha256_hex);
     temporary.as_file().sync_all()?;
 
-    if replace {
-        temporary.persist(&dest)?;
-    } else {
-        temporary.persist_noclobber(&dest)?;
-    }
-    let stored = StoredBook { path: dest, bytes };
-    update_index(index, id, Some(stored.clone()));
-    sync_dir(dir);
-    Ok((WriteOutcome::Written(stored), sha256))
+    publish_staged(dir, id, name, temporary, bytes, sha256, force, index)
 }
 
 /// Временный файл для публикации книги: в отличие от `NamedTempFile::new_in`
 /// (0600), создаётся с обычными правами 0666 с учётом umask, чтобы итоговый
 /// `.fb2` был читаем другими сервисами библиотеки (OPDS/filebrowser).
-fn temporary_file_in(dir: &Path) -> io::Result<NamedTempFile> {
+pub(crate) fn temporary_file_in(dir: &Path) -> io::Result<NamedTempFile> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -953,5 +1238,133 @@ mod tests {
         };
         let saved_mode = fs::metadata(&saved.path).unwrap().permissions().mode() & 0o777;
         assert_eq!(saved_mode, control_mode);
+    }
+
+    #[test]
+    fn truncated_hint_prefers_other_nonempty_copy() {
+        use std::sync::Mutex;
+        let dir = tempfile::tempdir().unwrap();
+        let truncated = dir.path().join("aaa — T [flibusta-55].fb2");
+        let valid = dir.path().join("zzz — T [flibusta-55].fb2");
+        fs::write(&truncated, b"").unwrap();
+        fs::write(&valid, b"intact").unwrap();
+
+        let index = Mutex::new(HashMap::new());
+        index.lock().unwrap().insert(
+            55,
+            StoredBook {
+                path: truncated.clone(),
+                bytes: 100,
+            },
+        );
+        let outcome = save_indexed(
+            dir.path(),
+            55,
+            &file_name(55, "Author", "New"),
+            &mut book(b"fresh"),
+            false,
+            &index,
+        )
+        .unwrap();
+        assert_eq!(
+            outcome,
+            WriteOutcome::Exists(StoredBook {
+                path: valid,
+                bytes: 6,
+            })
+        );
+        assert_eq!(fs::read(&truncated).unwrap(), b"");
+    }
+
+    #[test]
+    fn file_name_for_path_limit_truncates_utf8_and_rejects_tiny_budget() {
+        let dir = Path::new(r"C:\Users\Developer\Documents\Library\SciFi");
+        let long_label = "Я".repeat(150);
+        let name = file_name_for_path_limit(dir, 42, &long_label, Some(120)).unwrap();
+        let full = format!("{}\\{name}", dir.display());
+        assert!(full.encode_utf16().count() <= 120, "{full}");
+        assert!(name.ends_with(" [flibusta-42].fb2"), "{name}");
+
+        let tiny = "a".repeat(250);
+        let tiny_dir = Path::new(&tiny);
+        let err = file_name_for_path_limit(tiny_dir, 42, "Title", Some(259)).unwrap_err();
+        assert!(
+            err.raw_os_error() == Some(206) || err.kind() == io::ErrorKind::InvalidInput,
+            "{err:?}"
+        );
+
+        let extended = Path::new(r"\\?\C:\Very\Long\Path\Directory\Name");
+        let ext_name = file_name_for_path_limit(extended, 42, &"A".repeat(220), Some(10)).unwrap();
+        assert!(ext_name.len() <= 255);
+    }
+
+    #[test]
+    fn persist_with_retry_returns_exists_on_collision_and_replaces_zero_byte() {
+        use std::sync::Mutex;
+        let dir = tempfile::tempdir().unwrap();
+        let index = Mutex::new(HashMap::new());
+        let name = file_name(88, "A", "T");
+        let mut dest = dir.path().join(&name);
+        fs::write(&dest, b"existing").unwrap();
+
+        let mut temp = temporary_file_in(dir.path()).unwrap();
+        temp.as_file_mut().write_all(b"new").unwrap();
+        let mut replace = false;
+        let outcome = persist_with_retry(
+            dir.path(),
+            88,
+            temp,
+            &mut dest,
+            &mut replace,
+            Some(&index),
+            |_| {},
+        )
+        .unwrap();
+        assert!(matches!(outcome, PersistOutcome::Exists(ref b) if b.bytes == 8));
+        assert_eq!(index.lock().unwrap()[&88].bytes, 8);
+
+        // При 0-байтной коллизии переключается на replace и сохраняет содержимое.
+        fs::write(&dest, b"").unwrap();
+        let mut temp2 = temporary_file_in(dir.path()).unwrap();
+        temp2.as_file_mut().write_all(b"recovered").unwrap();
+        let mut replace2 = false;
+        let outcome2 = persist_with_retry(
+            dir.path(),
+            88,
+            temp2,
+            &mut dest,
+            &mut replace2,
+            Some(&index),
+            |_| {},
+        )
+        .unwrap();
+        assert!(matches!(outcome2, PersistOutcome::Written));
+        assert_eq!(fs::read(&dest).unwrap(), b"recovered");
+    }
+
+    #[test]
+    fn save_staged_indexed_with_sha256_publishes_directly() {
+        use std::sync::Mutex;
+        let dir = tempfile::tempdir().unwrap();
+        let index = Mutex::new(HashMap::new());
+        let mut temp = temporary_file_in(dir.path()).unwrap();
+        temp.as_file_mut().write_all(b"staged-body").unwrap();
+        let (outcome, sha) = save_staged_indexed_with_sha256(
+            dir.path(),
+            91,
+            &file_name(91, "Author", "Staged"),
+            temp,
+            11,
+            Some("deadbeef".into()),
+            false,
+            &index,
+        )
+        .unwrap();
+        assert!(matches!(outcome, WriteOutcome::Written(ref b) if b.bytes == 11));
+        assert_eq!(sha.as_deref(), Some("deadbeef"));
+        assert_eq!(
+            fs::read(&index.lock().unwrap()[&91].path).unwrap(),
+            b"staged-body"
+        );
     }
 }

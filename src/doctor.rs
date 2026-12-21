@@ -16,8 +16,9 @@ use serde::Serialize;
 
 use crate::{
     cli::DoctorArgs,
-    config::{self, Config},
+    config::{self, Config, SettingSource},
     credentials::{self, CredentialStore, KeyringStore, LoadedCredentials},
+    errors::{error_hint, ErrorCode, NetErrorKind},
     session::{is_cloudflare_meta, looks_like_cloudflare_body, Session, SessionError, Timeouts},
     settings,
     transport::{Transport, TransportError},
@@ -73,9 +74,9 @@ impl DoctorReport {
     }
 }
 
-pub(crate) struct DoctorParams<'a> {
+pub struct DoctorParams<'a> {
     pub args: &'a DoctorArgs,
-    pub env: &'a dyn Fn(&str) -> Option<String>,
+    pub env: &'a (dyn Fn(&str) -> Option<String> + Send + Sync),
     pub home: Option<PathBuf>,
     pub config_path: Option<PathBuf>,
     pub transport: Option<Arc<dyn Transport>>,
@@ -99,7 +100,7 @@ pub async fn run_doctor(args: &DoctorArgs, output: &mut impl Write) -> io::Resul
     run_doctor_with(params, output).await
 }
 
-async fn run_doctor_with(
+pub async fn run_doctor_with(
     params: DoctorParams<'_>,
     output: &mut impl Write,
 ) -> io::Result<ExitCode> {
@@ -163,20 +164,27 @@ async fn run_doctor_with(
     };
 
     let mut checks = Vec::new();
+    let loopback_proxy_note =
+        if config::is_loopback_base(&cfg.base_url) && cfg.sources.proxy != SettingSource::Default {
+            " (для loopback прокси отключён)"
+        } else {
+            ""
+        };
     checks.push(DoctorCheck {
         id: "config",
         status: DoctorCheckStatus::Ok,
         summary: format!(
-            "конфигурация корректна (источники: зеркало={}, прокси={}, библиотека={})",
+            "конфигурация корректна (источники: зеркало={}, прокси={}, библиотека={}){}",
             cfg.sources.base_url.as_str(),
             cfg.sources.proxy.as_str(),
-            cfg.sources.library.as_str()
+            cfg.sources.library.as_str(),
+            loopback_proxy_note
         ),
         hint: None,
     });
 
     // Сеть/прокси: один короткий HTTP-запрос к корню зеркала через настроенный
-    // маршрут. Ошибки классифицируются без вывода сырых сообщений транспорта.
+    // маршрут. Ошибки классифицируются строго по типизированным кодам.
     let session = match params.transport.clone() {
         Some(custom) => Session::with_transport(&cfg.base_url, DOCTOR_TIMEOUTS, custom),
         None => Session::new_with_proxy(&cfg.base_url, DOCTOR_TIMEOUTS, cfg.proxy.as_deref()),
@@ -213,7 +221,11 @@ async fn run_doctor_with(
             Some(session)
         }
         Err(error) => {
-            let (summary, hint) = network_failure(&error, &cfg.base_url, cfg.proxy.as_deref());
+            let (summary, hint) = network_failure(
+                &ProbeError::Session(error),
+                &cfg.base_url,
+                cfg.proxy.as_deref(),
+            );
             checks.push(DoctorCheck {
                 id: "network",
                 status: DoctorCheckStatus::Fail,
@@ -231,7 +243,11 @@ async fn run_doctor_with(
                 id: "auth",
                 status: DoctorCheckStatus::Fail,
                 summary: format!("не удалось прочитать учётные данные: {error}"),
-                hint: Some("проверьте --cred <FILE> или выполните flibusta-rs setup".to_string()),
+                hint: error_hint(error.error_code())
+                    .map(str::to_string)
+                    .or_else(|| {
+                        Some("проверьте --cred <FILE> или выполните flibusta-rs setup".to_string())
+                    }),
             },
             _ => DoctorCheck {
                 id: "auth",
@@ -255,27 +271,39 @@ async fn run_doctor_with(
             }
         }
         (Some(loaded), _) => {
+            let warning_note = loaded
+                .keyring_warning()
+                .map(|w| format!("; предупреждение: {}", w.message))
+                .unwrap_or_default();
+            let warning_hint = loaded.keyring_warning().and_then(|w| w.hint.clone());
             if !network_ok {
                 DoctorCheck {
                     id: "auth",
                     status: DoctorCheckStatus::Skip,
-                    summary: "проверка входа пропущена: зеркало/сеть недоступны".to_string(),
-                    hint: Some("сначала устраните проблему из проверки network".to_string()),
+                    summary: format!(
+                        "проверка входа пропущена: зеркало/сеть недоступны{warning_note}"
+                    ),
+                    hint: Some(warning_hint.unwrap_or_else(|| {
+                        "сначала устраните проблему из проверки network".to_string()
+                    })),
                 }
             } else if let Some(session) = session.as_ref() {
                 match session.check_login(&loaded.pair()).await {
                     Ok(()) => DoctorCheck {
                         id: "auth",
                         status: DoctorCheckStatus::Ok,
-                        summary: format!("вход выполнен ({})", loaded.source.description()),
-                        hint: None,
+                        summary: format!(
+                            "вход выполнен ({}){warning_note}",
+                            loaded.source.description()
+                        ),
+                        hint: warning_hint,
                     },
                     Err(error) => {
                         let (summary, hint) = auth_failure(&error);
                         DoctorCheck {
                             id: "auth",
                             status: DoctorCheckStatus::Fail,
-                            summary,
+                            summary: format!("{summary}{warning_note}"),
                             hint: Some(hint),
                         }
                     }
@@ -284,8 +312,12 @@ async fn run_doctor_with(
                 DoctorCheck {
                     id: "auth",
                     status: DoctorCheckStatus::Skip,
-                    summary: "проверка входа пропущена: HTTP-клиент не создан".to_string(),
-                    hint: Some("сначала устраните проблему из проверки network".to_string()),
+                    summary: format!(
+                        "проверка входа пропущена: HTTP-клиент не создан{warning_note}"
+                    ),
+                    hint: Some(warning_hint.unwrap_or_else(|| {
+                        "сначала устраните проблему из проверки network".to_string()
+                    })),
                 }
             }
         }
@@ -306,7 +338,12 @@ async fn run_doctor_with(
     write_report(output, args.json, &report)
 }
 
-async fn probe_mirror(session: &Session, base: &str) -> Result<(), SessionError> {
+enum ProbeError {
+    Transport(TransportError),
+    Session(SessionError),
+}
+
+async fn probe_mirror(session: &Session, base: &str) -> Result<(), ProbeError> {
     const MAX_ROOT_BYTES: usize = 8 * 1024 * 1024;
     let url = format!("{}/", base.trim_end_matches('/'));
     match session.transport().get_text(&url, MAX_ROOT_BYTES).await {
@@ -315,125 +352,263 @@ async fn probe_mirror(session: &Session, base: &str) -> Result<(), SessionError>
             if is_cloudflare_meta(status, &response.meta)
                 || looks_like_cloudflare_body(&response.body)
             {
-                return Err(SessionError::Cloudflare(status));
+                return Err(ProbeError::Session(SessionError::Cloudflare(status)));
             }
             if !response.meta.is_success() {
-                return Err(SessionError::Status(status));
+                return Err(ProbeError::Session(SessionError::Status(status)));
             }
             Ok(())
         }
-        Err(TransportError::Network(message)) => Err(SessionError::Request(message)),
-        Err(TransportError::TooLarge) => Err(SessionError::PageTooLarge),
+        Err(error) => Err(ProbeError::Transport(error)),
     }
 }
 
-fn network_failure(error: &SessionError, base: &str, proxy: Option<&str>) -> (String, String) {
+fn network_failure(error: &ProbeError, base: &str, proxy: Option<&str>) -> (String, String) {
     let proxy_note = proxy
         .map(|value| format!(" через прокси {}", config::mask_proxy(value)))
         .unwrap_or_default();
-    let proxy_hint =
+    let default_hint =
         "проверьте прокси (--proxy) и доступность зеркала; укажите другое зеркало (--base-url)"
             .to_string();
     match error {
-        SessionError::Cloudflare(_) => (
-            format!("зеркало {base}{proxy_note} закрыто Cloudflare/защитой"),
-            "попробуйте рабочий прокси (--proxy) или другое зеркало (--base-url)".to_string(),
+        ProbeError::Transport(TransportError::BlockedRedirect(_)) => (
+            format!("зеркало {base}{proxy_note} перенаправило на недопустимый адрес"),
+            "проверьте зеркало (--base-url): редирект заблокирован политикой безопасности"
+                .to_string(),
         ),
-        SessionError::Status(status) => {
-            let code = status.as_u16();
-            if matches!(code, 403 | 429 | 503) {
-                (
-                    format!("зеркало {base}{proxy_note} ответило HTTP {code} (блокировка/защита)"),
-                    "попробуйте рабочий прокси (--proxy) или другое зеркало (--base-url)"
-                        .to_string(),
-                )
-            } else {
-                (
-                    format!("зеркало {base}{proxy_note} ответило HTTP {code}"),
-                    "проверьте зеркало (--base-url) и повторите".to_string(),
-                )
-            }
-        }
-        SessionError::Request(message) | SessionError::Client(message) => {
-            let lower = message.to_ascii_lowercase();
-            let dns = lower.contains("dns")
-                || lower.contains("resolve")
-                || lower.contains("name or service")
-                || lower.contains("lookup");
-            if dns && proxy.is_none() {
-                (
-                    format!("DNS: имя зеркала {base} не разрешается"),
-                    "проверьте домен зеркала (--base-url), DNS или укажите прокси (--proxy)"
-                        .to_string(),
-                )
-            } else if proxy.is_some() {
-                (
-                    format!(
-                        "не удалось подключиться к зеркалу {base}{proxy_note} (прокси недоступен или зеркало заблокировано)"
-                    ),
-                    proxy_hint,
-                )
-            } else if lower.contains("certificate")
-                || lower.contains("tls")
-                || lower.contains("handshake")
-            {
-                (
-                    format!("TLS: не удалось установить соединение с {base}"),
-                    "проверьте системное время/сертификаты или укажите другое зеркало (--base-url)"
-                        .to_string(),
-                )
-            } else {
-                (
-                    format!("не удалось подключиться к зеркалу {base} (DNS/TCP/TLS)"),
-                    proxy_hint,
-                )
-            }
-        }
-        SessionError::PageTooLarge => (
+        ProbeError::Transport(TransportError::TooLarge) => (
             "ответ зеркала превышает допустимый размер".to_string(),
             "проверьте зеркало (--base-url)".to_string(),
         ),
-        SessionError::LoginFormNotParsed => (
-            "форма входа на зеркале не разобрана".to_string(),
-            "проверьте зеркало (--base-url)".to_string(),
+        ProbeError::Transport(TransportError::Io { kind, .. }) => (
+            format!("ошибка ввода-вывода при проверке {base}: {}", kind.as_str()),
+            error_hint(kind.to_error_code())
+                .map(str::to_string)
+                .unwrap_or(default_hint),
         ),
-        SessionError::LoginRejected => (
-            "вход отклонён зеркалом".to_string(),
-            "проверьте учётные данные (--cred) или выполните setup".to_string(),
-        ),
+        ProbeError::Transport(TransportError::Network { kind, status, .. }) => match kind {
+            NetErrorKind::Dns => (
+                format!("DNS: имя зеркала {base}{proxy_note} не разрешается"),
+                error_hint(ErrorCode::DnsResolution)
+                    .map(str::to_string)
+                    .unwrap_or(default_hint),
+            ),
+            NetErrorKind::Tls => (
+                format!("TLS: не удалось установить соединение с {base}{proxy_note}"),
+                error_hint(ErrorCode::TlsError)
+                    .map(str::to_string)
+                    .unwrap_or(default_hint),
+            ),
+            NetErrorKind::ConnectTimeout | NetErrorKind::ReadTimeout => (
+                format!("таймаут подключения к зеркалу {base}{proxy_note}"),
+                error_hint(kind.to_error_code())
+                    .map(str::to_string)
+                    .unwrap_or(default_hint),
+            ),
+            NetErrorKind::Proxy => (
+                format!("ошибка прокси при подключении к {base}{proxy_note}"),
+                error_hint(ErrorCode::ProxyError)
+                    .map(str::to_string)
+                    .unwrap_or(default_hint),
+            ),
+            NetErrorKind::Redirect => (
+                format!("зеркало {base}{proxy_note} перенаправило на недопустимый адрес"),
+                "проверьте зеркало (--base-url) или прокси (--proxy)".to_string(),
+            ),
+            NetErrorKind::Reset | NetErrorKind::Truncated | NetErrorKind::Body => (
+                format!("соединение с зеркалом {base}{proxy_note} оборвалось"),
+                error_hint(kind.to_error_code())
+                    .map(str::to_string)
+                    .unwrap_or(default_hint),
+            ),
+            NetErrorKind::Decode | NetErrorKind::Other => {
+                let status_note = status
+                    .map(|code| format!(" (HTTP {code})"))
+                    .unwrap_or_default();
+                (
+                    format!("не удалось подключиться к зеркалу {base}{proxy_note}{status_note}"),
+                    error_hint(kind.to_error_code())
+                        .map(str::to_string)
+                        .unwrap_or(default_hint),
+                )
+            }
+        },
+        ProbeError::Session(session_error) => {
+            let code = session_error.error_code();
+            match code {
+                ErrorCode::CaptchaRequired => (
+                    format!("зеркало {base}{proxy_note} запросило капчу"),
+                    error_hint(code).map(str::to_string).unwrap_or(default_hint),
+                ),
+                ErrorCode::CloudflareChallenge => (
+                    format!("зеркало {base}{proxy_note} закрыто Cloudflare/защитой"),
+                    "попробуйте рабочий прокси (--proxy) или другое зеркало (--base-url)"
+                        .to_string(),
+                ),
+                ErrorCode::Forbidden => (
+                    format!("зеркало {base}{proxy_note} ответило HTTP 403 (доступ запрещён)"),
+                    error_hint(code).map(str::to_string).unwrap_or(default_hint),
+                ),
+                ErrorCode::RateLimited => (
+                    format!(
+                        "зеркало {base}{proxy_note} ответило HTTP 429 (слишком много запросов)"
+                    ),
+                    error_hint(code).map(str::to_string).unwrap_or(default_hint),
+                ),
+                ErrorCode::DnsResolution => (
+                    format!("DNS: имя зеркала {base}{proxy_note} не разрешается"),
+                    error_hint(code).map(str::to_string).unwrap_or(default_hint),
+                ),
+                ErrorCode::TlsError => (
+                    format!("TLS: не удалось установить соединение с {base}{proxy_note}"),
+                    error_hint(code).map(str::to_string).unwrap_or(default_hint),
+                ),
+                ErrorCode::ConnectTimeout | ErrorCode::ReadTimeout => (
+                    format!("таймаут подключения к зеркалу {base}{proxy_note}"),
+                    error_hint(code).map(str::to_string).unwrap_or(default_hint),
+                ),
+                ErrorCode::ProxyError => (
+                    format!("ошибка прокси при подключении к {base}{proxy_note}"),
+                    error_hint(code).map(str::to_string).unwrap_or(default_hint),
+                ),
+                ErrorCode::BlockedRedirect => (
+                    format!("зеркало {base}{proxy_note} перенаправило на недопустимый адрес"),
+                    "проверьте зеркало (--base-url) или прокси (--proxy)".to_string(),
+                ),
+                ErrorCode::PageTooLarge => (
+                    "ответ зеркала превышает допустимый размер".to_string(),
+                    "проверьте зеркало (--base-url)".to_string(),
+                ),
+                _ => match session_error {
+                    SessionError::Status(status) => {
+                        let code_num = status.as_u16();
+                        if code_num == 503 {
+                            (
+                                format!(
+                                    "зеркало {base}{proxy_note} временно недоступно (HTTP 503)"
+                                ),
+                                "повторите позже или попробуйте другой прокси (--proxy) / зеркало (--base-url)"
+                                    .to_string(),
+                            )
+                        } else if matches!(code_num, 403 | 429) {
+                            (
+                                format!(
+                                    "зеркало {base}{proxy_note} ответило HTTP {code_num} (блокировка/защита)"
+                                ),
+                                "попробуйте рабочий прокси (--proxy) или другое зеркало (--base-url)"
+                                    .to_string(),
+                            )
+                        } else {
+                            (
+                                format!("зеркало {base}{proxy_note} ответило HTTP {code_num}"),
+                                "проверьте зеркало (--base-url) и повторите".to_string(),
+                            )
+                        }
+                    }
+                    SessionError::LoginFormNotParsed => (
+                        "форма входа на зеркале не разобрана".to_string(),
+                        "проверьте зеркало (--base-url)".to_string(),
+                    ),
+                    SessionError::LoginRejected => (
+                        "вход отклонён зеркалом".to_string(),
+                        "проверьте учётные данные (--cred) или выполните setup".to_string(),
+                    ),
+                    _ => (
+                        format!("не удалось подключиться к зеркалу {base}{proxy_note}"),
+                        error_hint(code).map(str::to_string).unwrap_or(default_hint),
+                    ),
+                },
+            }
+        }
     }
 }
 
 fn auth_failure(error: &SessionError) -> (String, String) {
-    match error {
-        SessionError::LoginRejected => (
+    let code = error.error_code();
+    match code {
+        ErrorCode::WrongCredentials => (
             "ошибка авторизации: неверный логин или пароль".to_string(),
             "проверьте --cred <FILE> или перезапустите flibusta-rs setup".to_string(),
         ),
-        SessionError::Status(status) if *status == reqwest::StatusCode::UNAUTHORIZED => (
-            "ошибка авторизации: неверный логин или пароль".to_string(),
-            "проверьте --cred <FILE> или перезапустите flibusta-rs setup".to_string(),
+        ErrorCode::CaptchaRequired => (
+            "зеркало запросило капчу при попытке входа".to_string(),
+            error_hint(code)
+                .map(str::to_string)
+                .unwrap_or_else(|| "откройте зеркало в браузере или смените --proxy".to_string()),
         ),
-        SessionError::Cloudflare(_) => (
+        ErrorCode::CloudflareChallenge => (
             "зеркало закрыто Cloudflare/защитой при попытке входа".to_string(),
             "попробуйте рабочий прокси (--proxy) или другое зеркало (--base-url)".to_string(),
         ),
-        SessionError::Request(_) | SessionError::Client(_) => (
-            "не удалось проверить вход: сетевая ошибка".to_string(),
-            "проверьте доступность зеркала и прокси (--proxy)".to_string(),
+        ErrorCode::Forbidden => (
+            "доступ запрещён при попытке входа (HTTP 403)".to_string(),
+            error_hint(code)
+                .map(str::to_string)
+                .unwrap_or_else(|| "проверьте права аккаунта, --base-url или --proxy".to_string()),
         ),
-        SessionError::Status(status) => (
-            format!("сервер вернул HTTP {} при проверке входа", status.as_u16()),
-            "проверьте зеркало (--base-url) или повторите позже".to_string(),
+        ErrorCode::RateLimited => (
+            "слишком много попыток входа (HTTP 429)".to_string(),
+            error_hint(code)
+                .map(str::to_string)
+                .unwrap_or_else(|| "подождите и повторите позже".to_string()),
         ),
-        SessionError::LoginFormNotParsed => (
-            "не удалось разобрать форму входа на зеркале".to_string(),
-            "проверьте зеркало (--base-url)".to_string(),
+        ErrorCode::DnsResolution => (
+            "не удалось проверить вход: ошибка DNS (имя зеркала не разрешается)".to_string(),
+            error_hint(code)
+                .map(str::to_string)
+                .unwrap_or_else(|| "проверьте домен зеркала, DNS или прокси (--proxy)".to_string()),
         ),
-        SessionError::PageTooLarge => (
+        ErrorCode::TlsError => (
+            "не удалось проверить вход: ошибка TLS/сертификата".to_string(),
+            error_hint(code)
+                .map(str::to_string)
+                .unwrap_or_else(|| "проверьте системное время и сертификаты".to_string()),
+        ),
+        ErrorCode::ConnectTimeout | ErrorCode::ReadTimeout => (
+            "не удалось проверить вход: таймаут соединения".to_string(),
+            error_hint(code)
+                .map(str::to_string)
+                .unwrap_or_else(|| "повторите позже или смените зеркало (--base-url)".to_string()),
+        ),
+        ErrorCode::ProxyError => (
+            "не удалось проверить вход: ошибка прокси".to_string(),
+            error_hint(code)
+                .map(str::to_string)
+                .unwrap_or_else(|| "проверьте URL и доступность прокси (--proxy)".to_string()),
+        ),
+        ErrorCode::BlockedRedirect => (
+            "не удалось проверить вход: редирект заблокирован политикой безопасности".to_string(),
+            error_hint(code).map(str::to_string).unwrap_or_else(|| {
+                "проверьте зеркало (--base-url) или прокси (--proxy)".to_string()
+            }),
+        ),
+        ErrorCode::PageTooLarge => (
             "ответ зеркала превышает допустимый размер".to_string(),
             "проверьте зеркало (--base-url)".to_string(),
         ),
+        _ => match error {
+            SessionError::Status(status) if *status == reqwest::StatusCode::SERVICE_UNAVAILABLE => {
+                (
+                    "зеркало временно недоступно при проверке входа (HTTP 503)".to_string(),
+                    "повторите позже или попробуйте другой прокси (--proxy) / зеркало (--base-url)"
+                        .to_string(),
+                )
+            }
+            SessionError::Status(status) => (
+                format!("сервер вернул HTTP {} при проверке входа", status.as_u16()),
+                "проверьте зеркало (--base-url) или повторите позже".to_string(),
+            ),
+            SessionError::LoginFormNotParsed => (
+                "не удалось разобрать форму входа на зеркале".to_string(),
+                "проверьте зеркало (--base-url)".to_string(),
+            ),
+            _ => (
+                "не удалось проверить вход: сетевая ошибка".to_string(),
+                error_hint(code).map(str::to_string).unwrap_or_else(|| {
+                    "проверьте доступность зеркала и прокси (--proxy)".to_string()
+                }),
+            ),
+        },
     }
 }
 
@@ -583,7 +758,7 @@ mod tests {
 
     async fn invoke(
         args: &DoctorArgs,
-        env: &dyn Fn(&str) -> Option<String>,
+        env: &(dyn Fn(&str) -> Option<String> + Send + Sync),
         home: &Path,
         config_path: Option<&Path>,
         transport: Option<Arc<dyn Transport>>,
@@ -914,5 +1089,147 @@ mod tests {
         assert_eq!(value["ok"], false);
         assert_eq!(value["checks"][0]["id"], "config");
         assert_eq!(value["checks"][0]["status"], "fail");
+    }
+
+    #[tokio::test]
+    async fn doctor_classifies_dns_tls_timeout_via_typed_transport_error() {
+        struct ErrorTransport(NetErrorKind);
+        #[async_trait::async_trait]
+        impl Transport for ErrorTransport {
+            async fn get_text(
+                &self,
+                _url: &str,
+                _max_bytes: usize,
+            ) -> Result<crate::transport::TextResponse, TransportError> {
+                Err(TransportError::Network {
+                    kind: self.0,
+                    status: None,
+                    message: "opaque".to_string(),
+                })
+            }
+            async fn post_form_text(
+                &self,
+                _url: &str,
+                _form: &[(String, String)],
+                _max_bytes: usize,
+            ) -> Result<crate::transport::TextResponse, TransportError> {
+                unreachable!()
+            }
+            async fn get_stream(
+                &self,
+                _url: &str,
+                _headers: &[(String, String)],
+            ) -> Result<crate::transport::StreamResponse, TransportError> {
+                unreachable!()
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("Books");
+        std::fs::create_dir(&library).unwrap();
+        let args = doctor_args(&[
+            "--json",
+            "--base-url",
+            "https://mock.example",
+            "--library",
+            library.to_str().unwrap(),
+        ]);
+
+        for (kind, needle) in [
+            (NetErrorKind::Dns, "DNS"),
+            (NetErrorKind::Tls, "TLS"),
+            (NetErrorKind::ConnectTimeout, "таймаут"),
+            (NetErrorKind::ReadTimeout, "таймаут"),
+        ] {
+            let (code, out) = invoke(
+                &args,
+                &env_none,
+                dir.path(),
+                None,
+                Some(Arc::new(ErrorTransport(kind))),
+                &MemoryStore::new(),
+            )
+            .await;
+            assert_eq!(code, 1, "{kind:?}: {out}");
+            let value: Value = serde_json::from_str(&out).unwrap();
+            let network = value["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|check| check["id"] == "network")
+                .unwrap();
+            assert_eq!(network["status"], "fail");
+            assert!(
+                network["summary"].as_str().unwrap().contains(needle),
+                "{kind:?}: {network}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_surfaces_keyring_unavailable_and_fallback_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("Books");
+        std::fs::create_dir(&library).unwrap();
+        let args = doctor_args(&[
+            "--json",
+            "--base-url",
+            "https://mock.example",
+            "--library",
+            library.to_str().unwrap(),
+        ]);
+
+        // Без legacy-файла ошибка keyring видна как fail в auth.
+        let (code, out) = invoke(
+            &args,
+            &env_none,
+            dir.path(),
+            None,
+            Some(Arc::new(ok_mirror())),
+            &MemoryStore::unavailable(),
+        )
+        .await;
+        assert_eq!(code, 1, "{out}");
+        let value: Value = serde_json::from_str(&out).unwrap();
+        let auth = value["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["id"] == "auth")
+            .unwrap();
+        assert_eq!(auth["status"], "fail", "{auth}");
+        assert!(auth["hint"]
+            .as_str()
+            .unwrap()
+            .contains("--credential-store file"));
+
+        // С legacy-файлом вход успешен, но в summary есть предупреждение о fallback.
+        std::fs::write(
+            dir.path().join(".flibusta.cred"),
+            "FLIBUSTA_USER=alice\nFLIBUSTA_PASS=secret\n",
+        )
+        .unwrap();
+        let (code, out) = invoke(
+            &args,
+            &env_none,
+            dir.path(),
+            None,
+            Some(Arc::new(ok_mirror())),
+            &MemoryStore::unavailable(),
+        )
+        .await;
+        assert_eq!(code, 0, "{out}");
+        let value: Value = serde_json::from_str(&out).unwrap();
+        let auth = value["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["id"] == "auth")
+            .unwrap();
+        assert_eq!(auth["status"], "ok", "{auth}");
+        assert!(
+            auth["summary"].as_str().unwrap().contains("предупреждение"),
+            "{auth}"
+        );
     }
 }

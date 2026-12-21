@@ -1,7 +1,9 @@
 //! Report models, JSON Lines output and summary.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
+
+use crate::errors::ErrorDetail;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -13,7 +15,7 @@ pub enum Status {
 
 /// Машинный класс ошибки для автоматики: позволяет строить политику повторов,
 /// не парся русский текст поля `error`. Аддитивное поле, старые поля сохранены.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ErrorKind {
     // `Other` — только для совместимого `BookReport::failed` без класса.
@@ -41,6 +43,9 @@ pub struct BookReport {
     /// SHA-256 сохранённого FB2 (только для status=ok).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// Подробные сведения об ошибке (включаются только при `--report-verbose`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<ErrorDetail>,
 }
 
 impl BookReport {
@@ -54,12 +59,19 @@ impl BookReport {
             error: None,
             error_kind: None,
             sha256: None,
+            detail: None,
         }
     }
 
     /// Прикрепляет SHA-256 сохранённого файла к отчёту об успешной закачке.
     pub fn with_sha256(mut self, sha256: Option<String>) -> Self {
         self.sha256 = sha256;
+        self
+    }
+
+    /// Прикрепляет подробное описание ошибки (для `--report-verbose`).
+    pub fn with_detail(mut self, detail: ErrorDetail) -> Self {
+        self.detail = Some(detail);
         self
     }
 
@@ -73,6 +85,7 @@ impl BookReport {
             error: None,
             error_kind: None,
             sha256: None,
+            detail: None,
         }
     }
 
@@ -92,6 +105,7 @@ impl BookReport {
             error: Some(error),
             error_kind: Some(kind),
             sha256: None,
+            detail: None,
         }
     }
 }
@@ -144,6 +158,8 @@ pub struct QueryFailure {
     pub error: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_kind: Option<ErrorKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<ErrorDetail>,
 }
 
 impl QueryFailure {
@@ -152,7 +168,13 @@ impl QueryFailure {
             query,
             error,
             error_kind: Some(kind),
+            detail: None,
         }
+    }
+
+    pub fn with_detail(mut self, detail: ErrorDetail) -> Self {
+        self.detail = Some(detail);
+        self
     }
 }
 
@@ -170,6 +192,11 @@ pub enum CheckStatus {
     Present,
     Missing,
     Invalid,
+    IoError,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 /// Строка аудита `--check` по одной книге.
@@ -181,6 +208,8 @@ pub struct CheckBook {
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<ErrorKind>,
 }
 
 /// Итоговая строка аудита `--check` для режима `--report jsonl`.
@@ -191,6 +220,8 @@ pub struct CheckSummary {
     pub present: usize,
     pub missing: usize,
     pub invalid: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub io_errors: usize,
 }
 
 /// Итог аудита `--check`: mode=check, счётчики и строки по книгам.
@@ -201,13 +232,15 @@ pub struct CheckReport {
     pub present: usize,
     pub missing: usize,
     pub invalid: usize,
+    #[serde(skip_serializing_if = "is_zero_usize")]
+    pub io_errors: usize,
     pub books: Vec<CheckBook>,
 }
 
 impl CheckReport {
-    /// Код возврата аудита: 1 при missing/invalid.
+    /// Код возврата аудита: 1 при missing/invalid/io_errors.
     pub fn exit_code(&self) -> i32 {
-        if self.missing > 0 || self.invalid > 0 {
+        if self.missing > 0 || self.invalid > 0 || self.io_errors > 0 {
             1
         } else {
             0
@@ -221,6 +254,24 @@ pub struct FatalReport {
     pub mode: &'static str,
     pub error_kind: ErrorKind,
     pub error: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<ErrorDetail>,
+}
+
+impl FatalReport {
+    pub fn new(error_kind: ErrorKind, error: String) -> Self {
+        Self {
+            mode: "fatal",
+            error_kind,
+            error,
+            detail: None,
+        }
+    }
+
+    pub fn with_detail(mut self, detail: ErrorDetail) -> Self {
+        self.detail = Some(detail);
+        self
+    }
 }
 
 /// Запись книги в плане `--dry-run` (развязана с `resolve::Candidate`).
@@ -346,12 +397,36 @@ mod tests {
             mode: "fatal",
             error_kind: ErrorKind::Validation,
             error: "boom".into(),
+            detail: None,
         };
         let v: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&fatal).unwrap()).unwrap();
         assert_eq!(v["mode"], "fatal");
         assert_eq!(v["error_kind"], "validation");
         assert_eq!(v["error"], "boom");
+        assert!(v.get("detail").is_none());
+
+        let detail = ErrorDetail::from_code(crate::errors::ErrorCode::RateLimited, "429");
+        let verbose_book = BookReport::failed_with_kind(9, "429".into(), ErrorKind::Status, 2)
+            .with_detail(detail.clone());
+        let bv: serde_json::Value = serde_json::from_str(&line_json(&verbose_book)).unwrap();
+        assert_eq!(bv["detail"]["code"], "rate_limited");
+        assert_eq!(bv["detail"]["category"], "retryable");
+        assert!(bv.get("hint").is_none());
+
+        let verbose_fatal = FatalReport::new(ErrorKind::Login, "bad pass".into()).with_detail(
+            ErrorDetail::from_code(crate::errors::ErrorCode::WrongCredentials, "bad pass"),
+        );
+        let fv: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&verbose_fatal).unwrap()).unwrap();
+        assert_eq!(fv["detail"]["code"], "wrong_credentials");
+        assert_eq!(fv["detail"]["category"], "user_action_required");
+
+        let verbose_query =
+            QueryFailure::new("q".into(), "429".into(), ErrorKind::Status).with_detail(detail);
+        let qv: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&verbose_query).unwrap()).unwrap();
+        assert_eq!(qv["detail"]["code"], "rate_limited");
     }
 
     #[test]
@@ -361,16 +436,19 @@ mod tests {
             status: CheckStatus::Present,
             path: Some("/books/a.fb2".into()),
             error: None,
+            error_kind: None,
         };
         let v: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&check).unwrap()).unwrap();
         assert_eq!(v["status"], "present");
+        assert!(v.get("error_kind").is_none());
 
         let missing = CheckBook {
             id: 43,
             status: CheckStatus::Missing,
             path: None,
             error: None,
+            error_kind: None,
         };
         let v: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&missing).unwrap()).unwrap();
@@ -381,10 +459,46 @@ mod tests {
             status: CheckStatus::Invalid,
             path: Some("/books/b.fb2".into()),
             error: Some("bad".into()),
+            error_kind: Some(ErrorKind::Validation),
         };
         let v: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&invalid).unwrap()).unwrap();
         assert_eq!(v["status"], "invalid");
+        assert_eq!(v["error_kind"], "validation");
+
+        let io_err = CheckBook {
+            id: 45,
+            status: CheckStatus::IoError,
+            path: Some("/books/c.fb2".into()),
+            error: Some("locked".into()),
+            error_kind: Some(ErrorKind::Storage),
+        };
+        let v: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&io_err).unwrap()).unwrap();
+        assert_eq!(v["status"], "io_error");
+        assert_eq!(v["error_kind"], "storage");
+
+        let summary_zero = CheckSummary {
+            mode: "check",
+            total: 1,
+            present: 1,
+            missing: 0,
+            invalid: 0,
+            io_errors: 0,
+        };
+        let sv: serde_json::Value = serde_json::to_value(&summary_zero).unwrap();
+        assert!(sv.get("io_errors").is_none());
+
+        let summary_io = CheckSummary {
+            mode: "check",
+            total: 1,
+            present: 0,
+            missing: 0,
+            invalid: 0,
+            io_errors: 1,
+        };
+        let sv2: serde_json::Value = serde_json::to_value(&summary_io).unwrap();
+        assert_eq!(sv2["io_errors"], 1);
 
         let plan_books = vec![PlanBook {
             id: 7,

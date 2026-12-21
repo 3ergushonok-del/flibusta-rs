@@ -360,10 +360,9 @@ async fn failed_login_does_not_count_or_start_downloads() {
         let dir = tempfile::tempdir().unwrap();
         let (code, report) =
             invoke(&mirror.base, dir.path(), &credentials(dir.path()), &["42"]).await;
-        assert_eq!(code, 2);
-        assert_eq!(report["summary"]["login_count"], 0);
-        assert_eq!(report["books"][0]["status"], "failed");
-        assert_eq!(report["books"][0]["error_kind"], "login");
+        assert_eq!(code, 2, "{report}");
+        assert_eq!(report["mode"], "fatal", "{report}");
+        assert_eq!(report["error_kind"], "login", "{report}");
         assert_eq!(mirror.logins(), 1);
         assert_eq!(mirror.downloads(), 0);
     }
@@ -1210,6 +1209,8 @@ fn run_with_isolated_env(test_path: &str, envs: &[(&str, &str)]) {
     cmd.env("FLIBUSTA_TEST_ISOLATED_ENV", "1");
     cmd.env_remove("FLIBUSTA_PROXY");
     cmd.env_remove("FLIBUSTA_BASE_URL");
+    cmd.env_remove("FLIBUSTA_LIBRARY");
+    cmd.env_remove("FLIBUSTA_CONFIG");
     for (k, v) in envs {
         cmd.env(k, v);
     }
@@ -1604,4 +1605,47 @@ async fn session_without_proxy_ignores_env_http_proxy() {
     let (code, report) = invoke(&mirror.base, dir.path(), &credentials(dir.path()), &["42"]).await;
     assert_eq!(code, 0, "{report}");
     assert_eq!(report["summary"]["ok"], 1);
+}
+
+#[tokio::test]
+async fn report_verbose_includes_detail_while_default_omits_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing");
+
+    // Обычный --report json не содержит поле detail на fatal.
+    let (code, text) = invoke_text("invalid mirror URL", dir.path(), &missing, &[]).await;
+    assert_eq!(code, 2);
+    let value: Value = serde_json::from_str(&text).unwrap();
+    assert!(value.get("detail").is_none(), "{value}");
+
+    // С --report-verbose поле detail появляется на fatal.
+    let (code, text) = invoke_text(
+        "invalid mirror URL",
+        dir.path(),
+        &missing,
+        &["--report-verbose"],
+    )
+    .await;
+    assert_eq!(code, 2);
+    let value: Value = serde_json::from_str(&text).unwrap();
+    assert!(value.get("detail").is_some(), "{value}");
+    assert_eq!(value["detail"]["kind"], value["error_kind"]);
+    assert!(value["detail"]["code"].as_str().is_some());
+    assert!(value["detail"]["category"].as_str().is_some());
+
+    // Для failed-книги без --report-verbose detail отсутствует, с флагом — присутствует.
+    let mirror = Mirror::start(Login::InvalidBook).await;
+    let cred = credentials(dir.path());
+    let (code, report) = invoke(&mirror.base, dir.path(), &cred, &["42"]).await;
+    assert_eq!(code, 1);
+    assert!(report["books"][0].get("detail").is_none(), "{report}");
+    assert!(report["books"][0].get("hint").is_none(), "{report}");
+
+    let (code, report) = invoke(&mirror.base, dir.path(), &cred, &["42", "--report-verbose"]).await;
+    assert_eq!(code, 1);
+    let detail = &report["books"][0]["detail"];
+    assert!(detail.is_object(), "{report}");
+    assert_eq!(detail["kind"], report["books"][0]["error_kind"]);
+    assert!(detail["code"].as_str().is_some());
+    assert!(detail["category"].as_str().is_some());
 }

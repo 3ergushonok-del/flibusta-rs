@@ -9,6 +9,9 @@ use std::{
 };
 
 use crate::{
+    credentials::Credentials,
+    errors::{ErrorCategory, ErrorCode, ErrorDetail},
+    events::{AuthFailureReason, Interaction},
     report::ErrorKind,
     transport::{HttpTransport, ResponseMeta, StreamResponse, Transport, TransportError},
 };
@@ -35,12 +38,20 @@ pub enum SessionError {
     Client(String),
     #[error("сетевая ошибка: {0}")]
     Request(String),
+    #[error("ошибка транспорта: {0}")]
+    Transport(TransportError),
     #[error("форма логина не разобрана (нет form_build_id)")]
     LoginFormNotParsed,
+    #[error("доступ запрещён ({0})")]
+    Forbidden(StatusCode),
     #[error("сервер вернул {0}")]
     Status(StatusCode),
     #[error("сервер вернул Cloudflare challenge ({0})")]
     Cloudflare(StatusCode),
+    #[error("сервер запросил капчу ({0})")]
+    Captcha(StatusCode),
+    #[error("превышен лимит запросов (429)")]
+    RateLimited { retry_after: Option<Duration> },
     #[error("сервер не подтвердил вход")]
     LoginRejected,
     #[error("HTML-ответ превышает {MAX_HTML_BYTES} байт")]
@@ -48,16 +59,49 @@ pub enum SessionError {
 }
 
 impl SessionError {
-    pub fn kind(&self) -> ErrorKind {
+    pub fn error_code(&self) -> ErrorCode {
         match self {
-            Self::Request(_) | Self::Client(_) => ErrorKind::Network,
-            Self::Cloudflare(_) => ErrorKind::Cloudflare,
-            Self::Status(StatusCode::FORBIDDEN) => ErrorKind::Cloudflare,
-            Self::Status(StatusCode::UNAUTHORIZED) => ErrorKind::Login,
-            Self::Status(_) => ErrorKind::Status,
-            Self::LoginFormNotParsed | Self::LoginRejected => ErrorKind::Login,
-            Self::PageTooLarge => ErrorKind::Validation,
+            Self::Client(_) => ErrorCode::ConfigInvalid,
+            Self::Request(_) => ErrorCode::NetworkOther,
+            Self::Transport(error) => error.error_code(),
+            Self::LoginFormNotParsed => ErrorCode::SessionExpired,
+            Self::Forbidden(_) => ErrorCode::Forbidden,
+            Self::Cloudflare(_) => ErrorCode::CloudflareChallenge,
+            Self::Captcha(_) => ErrorCode::CaptchaRequired,
+            Self::RateLimited { .. } => ErrorCode::RateLimited,
+            Self::Status(StatusCode::UNAUTHORIZED) => ErrorCode::SessionExpired,
+            Self::Status(StatusCode::FORBIDDEN) => ErrorCode::Forbidden,
+            Self::Status(StatusCode::NOT_FOUND) => ErrorCode::NotFound,
+            Self::Status(StatusCode::TOO_MANY_REQUESTS) => ErrorCode::RateLimited,
+            Self::Status(status) if status.is_server_error() => ErrorCode::ServerError,
+            Self::Status(_) => ErrorCode::HttpStatus,
+            Self::LoginRejected => ErrorCode::WrongCredentials,
+            Self::PageTooLarge => ErrorCode::PageTooLarge,
         }
+    }
+
+    pub fn error_detail(&self) -> ErrorDetail {
+        match self {
+            Self::Transport(error) => error.error_detail(),
+            Self::Forbidden(status)
+            | Self::Cloudflare(status)
+            | Self::Captcha(status)
+            | Self::Status(status) => ErrorDetail::from_code(self.error_code(), self.to_string())
+                .with_http_status(status.as_u16()),
+            Self::RateLimited { retry_after } => {
+                let mut detail = ErrorDetail::from_code(self.error_code(), self.to_string())
+                    .with_http_status(StatusCode::TOO_MANY_REQUESTS.as_u16());
+                if let Some(delay) = retry_after {
+                    detail = detail.with_retry_after_ms(delay.as_millis() as u64);
+                }
+                detail
+            }
+            _ => ErrorDetail::from_code(self.error_code(), self.to_string()),
+        }
+    }
+
+    pub fn kind(&self) -> ErrorKind {
+        self.error_code().kind()
     }
 }
 
@@ -85,6 +129,7 @@ pub struct Session {
     generation: AtomicU32,
     refresh_lock: AsyncMutex<()>,
     refresh_error: std::sync::Mutex<Option<(SessionError, Instant)>>,
+    creds: std::sync::Mutex<Option<Credentials>>,
     pub timeouts: Timeouts,
 }
 
@@ -165,6 +210,7 @@ impl Session {
             generation: AtomicU32::new(0),
             refresh_lock: AsyncMutex::new(()),
             refresh_error: std::sync::Mutex::new(None),
+            creds: std::sync::Mutex::new(None),
             timeouts,
         })
     }
@@ -184,6 +230,7 @@ impl Session {
             generation: AtomicU32::new(0),
             refresh_lock: AsyncMutex::new(()),
             refresh_error: std::sync::Mutex::new(None),
+            creds: std::sync::Mutex::new(None),
             timeouts,
         })
     }
@@ -192,6 +239,128 @@ impl Session {
     /// перед фазой закачки мог снова попытаться войти.
     pub fn clear_refresh_error(&self) {
         *self.refresh_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Сохраняет актуальные учётные данные внутри сессии и сбрасывает кэш
+    /// ошибки refresh для немедленной повторной попытки входа.
+    pub async fn update_credentials(&self, creds: Credentials) {
+        *self.creds.lock().unwrap_or_else(|e| e.into_inner()) = Some(creds);
+        self.clear_refresh_error();
+    }
+
+    /// Координированное обновление сессии с интерактивным запросом новых
+    /// учётных данных через [`Interaction`] (под `refresh_lock`).
+    ///
+    /// Параллельные задачи, заметившие одно и то же устаревшее поколение
+    /// сессии, спросят пароль ровно один раз.
+    pub async fn refresh_with_interaction(
+        &self,
+        observed: u32,
+        interaction: &dyn Interaction,
+        max_attempts: u32,
+    ) -> Result<(), SessionError> {
+        let _guard = self.refresh_lock.lock().await;
+        if self.generation() != observed {
+            return Ok(());
+        }
+        {
+            let mut last_error = self.refresh_error.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((error, cached_at)) = last_error.as_ref() {
+                let reauthable = matches!(
+                    error,
+                    SessionError::LoginRejected | SessionError::Status(StatusCode::UNAUTHORIZED)
+                );
+                if !reauthable && cached_at.elapsed() < REFRESH_ERROR_TTL {
+                    return Err(error.clone());
+                }
+                if cached_at.elapsed() >= REFRESH_ERROR_TTL {
+                    *last_error = None;
+                }
+            }
+        }
+
+        let mut prompt_attempts: u32 = 0;
+        loop {
+            let current = self
+                .creds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|c| (c.username().to_string(), c.password().to_string()));
+            let Some(pair) = current else {
+                if prompt_attempts >= max_attempts {
+                    let err = SessionError::LoginRejected;
+                    *self.refresh_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((err.clone(), Instant::now()));
+                    return Err(err);
+                }
+                prompt_attempts += 1;
+                let Some(next) = interaction
+                    .prompt_credentials(
+                        AuthFailureReason::CredentialsMissing,
+                        None,
+                        prompt_attempts,
+                        max_attempts,
+                    )
+                    .await
+                else {
+                    let err = SessionError::LoginRejected;
+                    *self.refresh_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((err.clone(), Instant::now()));
+                    return Err(err);
+                };
+                *self.creds.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
+                self.clear_refresh_error();
+                continue;
+            };
+
+            match self.login_once(&pair).await {
+                Ok(()) => {
+                    *self.refresh_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    self.generation.fetch_add(1, Ordering::Release);
+                    return Ok(());
+                }
+                Err(error)
+                    if matches!(
+                        error,
+                        SessionError::LoginRejected
+                            | SessionError::Status(StatusCode::UNAUTHORIZED)
+                    ) =>
+                {
+                    if prompt_attempts >= max_attempts {
+                        *self.refresh_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((error.clone(), Instant::now()));
+                        return Err(error);
+                    }
+                    prompt_attempts += 1;
+                    let reason = if matches!(error, SessionError::LoginRejected) {
+                        AuthFailureReason::WrongCredentials
+                    } else {
+                        AuthFailureReason::SessionExpired
+                    };
+                    let Some(next) = interaction
+                        .prompt_credentials(
+                            reason,
+                            Some(pair.0.as_str()),
+                            prompt_attempts,
+                            max_attempts,
+                        )
+                        .await
+                    else {
+                        *self.refresh_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((error.clone(), Instant::now()));
+                        return Err(error);
+                    };
+                    *self.creds.lock().unwrap_or_else(|e| e.into_inner()) = Some(next);
+                    self.clear_refresh_error();
+                }
+                Err(error) => {
+                    *self.refresh_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((error.clone(), Instant::now()));
+                    return Err(error);
+                }
+            }
+        }
     }
 
     /// Транспорт сессии (поиск/закачка ходят только через него).
@@ -244,7 +413,14 @@ impl Session {
                     return Ok(());
                 }
                 Err(error) if attempt < 2 && retryable_login_error(&error) => {
-                    tokio::time::sleep(Duration::from_secs(2 + attempt * 3)).await;
+                    let retry_after = match &error {
+                        SessionError::RateLimited { retry_after } => *retry_after,
+                        _ => None,
+                    };
+                    let base = retry_after
+                        .map(|d| d.min(MAX_RETRY_AFTER))
+                        .unwrap_or_else(|| Duration::from_secs(2 + attempt * 3));
+                    tokio::time::sleep(jittered_delay(base, delay_entropy(attempt as u32))).await;
                 }
                 Err(error) => {
                     *self.refresh_error.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -259,6 +435,9 @@ impl Session {
     async fn login_once(&self, (user, pass): &(String, String)) -> Result<(), SessionError> {
         let url = self.base.join("/p/login").expect("relative login path");
         let page = self.get_text("/p/login").await?;
+        if looks_like_captcha_body(page.as_bytes()) {
+            return Err(SessionError::Captcha(StatusCode::FORBIDDEN));
+        }
         if looks_like_cloudflare_body(page.as_bytes()) {
             return Err(SessionError::Cloudflare(StatusCode::FORBIDDEN));
         }
@@ -290,13 +469,12 @@ impl Session {
             .map_err(transport_error)?;
         if !response.meta.is_success() {
             let status = response.meta.status_code();
-            return Err(if is_cloudflare_meta(status, &response.meta) {
-                SessionError::Cloudflare(status)
-            } else {
-                SessionError::Status(status)
-            });
+            return Err(classify_http_status(status, &response.meta, &response.body));
         }
         let page = response.text_lossy();
+        if looks_like_captcha_body(page.as_bytes()) {
+            return Err(SessionError::Captcha(StatusCode::FORBIDDEN));
+        }
         if looks_like_cloudflare_body(page.as_bytes()) {
             return Err(SessionError::Cloudflare(StatusCode::FORBIDDEN));
         }
@@ -349,11 +527,7 @@ impl Session {
             .map_err(transport_error)?;
         if !response.meta.is_success() {
             let status = response.meta.status_code();
-            return Err(if is_cloudflare_meta(status, &response.meta) {
-                SessionError::Cloudflare(status)
-            } else {
-                SessionError::Status(status)
-            });
+            return Err(classify_http_status(status, &response.meta, &response.body));
         }
         Ok(response.text_lossy())
     }
@@ -379,12 +553,13 @@ impl Session {
                 Ok(response) => response,
                 Err(TransportError::TooLarge) => return Err(SessionError::PageTooLarge),
                 Err(error) => {
-                    if transient_retries < 2 {
+                    let mapped = transport_error(error);
+                    if transient_retries < 2 && retryable_login_error(&mapped) {
                         transient_retries += 1;
                         tokio::time::sleep(search_delay(transient_retries - 1, None)).await;
                         continue;
                     }
-                    return Err(transport_error(error));
+                    return Err(mapped);
                 }
             };
             let meta = &response.meta;
@@ -392,8 +567,19 @@ impl Session {
             let retry_after = meta.header("retry-after").and_then(parse_retry_after_value);
             if status.is_success() {
                 let body = response.text_lossy();
-                let document = Html::parse_document(&body);
-                if looks_like_search_cloudflare_page(&document, &body) {
+                let (captcha, cloudflare, login_doc) = {
+                    let document = Html::parse_document(&body);
+                    (
+                        looks_like_captcha_body(body.as_bytes())
+                            && !has_flibusta_search_elements(&document, &body),
+                        looks_like_search_cloudflare_page(&document, &body),
+                        looks_like_search_login_doc(&document),
+                    )
+                };
+                if captcha {
+                    return Err(SessionError::Captcha(StatusCode::FORBIDDEN));
+                }
+                if cloudflare {
                     if transient_retries < 2 {
                         transient_retries += 1;
                         tokio::time::sleep(search_delay(transient_retries - 1, retry_after)).await;
@@ -401,7 +587,7 @@ impl Session {
                     }
                     return Err(SessionError::Cloudflare(StatusCode::FORBIDDEN));
                 }
-                if looks_like_search_login_doc(&document) {
+                if login_doc {
                     match creds {
                         Some(creds) if refreshed_at != Some(generation) => {
                             self.refresh(generation, creds).await?;
@@ -423,12 +609,20 @@ impl Session {
                     _ => return Err(SessionError::Status(status)),
                 }
             }
-            let cloudflare = is_cloudflare_meta(status, meta);
-            if cloudflare
-                || status == StatusCode::TOO_MANY_REQUESTS
-                || status.is_server_error()
-                || (status == StatusCode::FORBIDDEN && transient_retries == 0)
-            {
+            if looks_like_captcha_body(&response.body) {
+                return Err(SessionError::Captcha(status));
+            }
+            let cloudflare =
+                is_cloudflare_meta(status, meta) || looks_like_cloudflare_body(&response.body);
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                if transient_retries < 2 {
+                    transient_retries += 1;
+                    tokio::time::sleep(search_delay(transient_retries - 1, retry_after)).await;
+                    continue;
+                }
+                return Err(SessionError::RateLimited { retry_after });
+            }
+            if cloudflare || status.is_server_error() {
                 if transient_retries < 2 {
                     transient_retries += 1;
                     tokio::time::sleep(search_delay(transient_retries - 1, retry_after)).await;
@@ -439,6 +633,9 @@ impl Session {
                 } else {
                     SessionError::Status(status)
                 });
+            }
+            if status == StatusCode::FORBIDDEN {
+                return Err(SessionError::Forbidden(status));
             }
             return Err(SessionError::Status(status));
         }
@@ -467,19 +664,51 @@ impl Session {
 
 fn transport_error(error: TransportError) -> SessionError {
     match error {
-        TransportError::Network(message) => SessionError::Request(message),
         TransportError::TooLarge => SessionError::PageTooLarge,
+        other => SessionError::Transport(other),
     }
 }
 
+pub fn classify_http_status(status: StatusCode, meta: &ResponseMeta, body: &[u8]) -> SessionError {
+    if looks_like_captcha_body(body) {
+        return SessionError::Captcha(status);
+    }
+    if is_cloudflare_meta(status, meta) || looks_like_cloudflare_body(body) {
+        return SessionError::Cloudflare(status);
+    }
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        let retry_after = meta.header("retry-after").and_then(parse_retry_after_value);
+        return SessionError::RateLimited { retry_after };
+    }
+    if status == StatusCode::FORBIDDEN {
+        return SessionError::Forbidden(status);
+    }
+    SessionError::Status(status)
+}
+
 fn retryable_login_error(error: &SessionError) -> bool {
-    // 403/Cloudflare ретраится ограниченно (цикл refresh — максимум 3 попытки),
-    // а не кэшируется как фатальный навсегда (TTL кеша в refresh).
-    matches!(error, SessionError::Request(_))
-        || matches!(error, SessionError::Cloudflare(_))
-        || matches!(error, SessionError::Status(status) if status.is_server_error()
-            || *status == StatusCode::FORBIDDEN
-            || *status == StatusCode::TOO_MANY_REQUESTS)
+    match error {
+        SessionError::Captcha(_)
+        | SessionError::LoginRejected
+        | SessionError::LoginFormNotParsed
+        | SessionError::Forbidden(_)
+        | SessionError::PageTooLarge
+        | SessionError::Client(_) => false,
+        SessionError::Request(_)
+        | SessionError::Cloudflare(_)
+        | SessionError::RateLimited { .. } => true,
+        SessionError::Transport(err) => {
+            !matches!(
+                err,
+                TransportError::BlockedRedirect(_)
+                    | TransportError::Io { .. }
+                    | TransportError::TooLarge
+            ) && matches!(err.error_code().category(), ErrorCategory::Retryable)
+        }
+        SessionError::Status(status) => {
+            status.is_server_error() || *status == StatusCode::TOO_MANY_REQUESTS
+        }
+    }
 }
 
 /// Разбор `Retry-After` (секунды или HTTP-date) с потолком [`MAX_RETRY_AFTER`].
@@ -586,6 +815,26 @@ pub fn looks_like_login_page(body: &[u8]) -> bool {
     login_form(&doc).is_some() && !has_logout_link(&doc)
 }
 
+/// Технические маркеры интерактивной капчи (Turnstile / reCAPTCHA / hCaptcha / Drupal).
+const CAPTCHA_MARKERS: &[&str] = &[
+    "cf-turnstile",
+    "g-recaptcha",
+    "h-captcha",
+    "captcha_sid",
+    "image_captcha",
+    "captcha_token",
+    "captcha-form",
+    "class=\"captcha\"",
+    "class='captcha'",
+];
+
+pub fn looks_like_captcha_body(body: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(body);
+    CAPTCHA_MARKERS
+        .iter()
+        .any(|marker| contains_ascii_ignore_case(&text, marker))
+}
+
 /// Сильные технические маркеры Cloudflare challenge-страницы.
 const STRONG_CLOUDFLARE_MARKERS: &[&str] = &[
     "cf-challenge",
@@ -665,6 +914,9 @@ pub fn is_cloudflare_meta(status: StatusCode, meta: &ResponseMeta) -> bool {
     }
     meta.header("cf-ray").is_some()
         || meta.header("cf-cache-status").is_some()
+        || meta
+            .header("cf-mitigated")
+            .is_some_and(|value| value.to_ascii_lowercase().contains("challenge"))
         || meta
             .header("server")
             .is_some_and(|value| value.to_ascii_lowercase().contains("cloudflare"))
@@ -784,22 +1036,209 @@ mod tests {
             ErrorKind::Cloudflare
         );
         assert_eq!(
+            SessionError::Cloudflare(StatusCode::FORBIDDEN).error_code(),
+            ErrorCode::CloudflareChallenge
+        );
+        assert_eq!(
+            SessionError::Forbidden(StatusCode::FORBIDDEN).kind(),
+            ErrorKind::Status
+        );
+        assert_eq!(
+            SessionError::Forbidden(StatusCode::FORBIDDEN).error_code(),
+            ErrorCode::Forbidden
+        );
+        assert_eq!(
             SessionError::Status(StatusCode::FORBIDDEN).kind(),
+            ErrorKind::Status
+        );
+        assert_eq!(
+            SessionError::Captcha(StatusCode::FORBIDDEN).kind(),
             ErrorKind::Cloudflare
+        );
+        assert_eq!(
+            SessionError::Captcha(StatusCode::FORBIDDEN).error_code(),
+            ErrorCode::CaptchaRequired
+        );
+        assert_eq!(
+            SessionError::Captcha(StatusCode::FORBIDDEN)
+                .error_code()
+                .category(),
+            ErrorCategory::UserActionRequired
+        );
+        assert_eq!(
+            SessionError::RateLimited {
+                retry_after: Some(Duration::from_secs(7))
+            }
+            .error_detail()
+            .retry_after_ms,
+            Some(7000)
         );
         assert_eq!(
             SessionError::Status(StatusCode::NOT_FOUND).kind(),
             ErrorKind::Status
         );
         assert_eq!(SessionError::LoginRejected.kind(), ErrorKind::Login);
+        assert_eq!(
+            SessionError::LoginRejected.error_code(),
+            ErrorCode::WrongCredentials
+        );
         assert_eq!(SessionError::Request("x".into()).kind(), ErrorKind::Network);
         assert!(retryable_login_error(&SessionError::Cloudflare(
             StatusCode::FORBIDDEN
         )));
-        assert!(retryable_login_error(&SessionError::Status(
+        assert!(retryable_login_error(&SessionError::RateLimited {
+            retry_after: None
+        }));
+        assert!(!retryable_login_error(&SessionError::Forbidden(
+            StatusCode::FORBIDDEN
+        )));
+        assert!(!retryable_login_error(&SessionError::Status(
+            StatusCode::FORBIDDEN
+        )));
+        assert!(!retryable_login_error(&SessionError::Captcha(
             StatusCode::FORBIDDEN
         )));
         assert!(!retryable_login_error(&SessionError::LoginRejected));
+    }
+
+    #[test]
+    fn distinguishes_403_cloudflare_captcha_and_retry_after_http_date() {
+        let plain_meta = ResponseMeta {
+            status: 403,
+            headers: std::collections::HashMap::new(),
+            final_url: "https://mirror/p/login".into(),
+            content_length: None,
+        };
+        assert!(matches!(
+            classify_http_status(StatusCode::FORBIDDEN, &plain_meta, b"access denied"),
+            SessionError::Forbidden(StatusCode::FORBIDDEN)
+        ));
+
+        let mut mitigated = std::collections::HashMap::new();
+        mitigated.insert("cf-mitigated".to_string(), "challenge".to_string());
+        let cf_meta = ResponseMeta {
+            headers: mitigated,
+            ..plain_meta.clone()
+        };
+        assert!(matches!(
+            classify_http_status(StatusCode::FORBIDDEN, &cf_meta, b"blocked"),
+            SessionError::Cloudflare(StatusCode::FORBIDDEN)
+        ));
+
+        for marker in [
+            b"<div class=\"cf-turnstile\"></div>".as_slice(),
+            b"<div class=\"g-recaptcha\"></div>".as_slice(),
+            b"<div class=\"h-captcha\"></div>".as_slice(),
+            b"<input name=\"captcha_sid\" value=\"1\">".as_slice(),
+            b"<img class=\"image_captcha\">".as_slice(),
+        ] {
+            assert!(looks_like_captcha_body(marker));
+            assert!(matches!(
+                classify_http_status(StatusCode::FORBIDDEN, &plain_meta, marker),
+                SessionError::Captcha(StatusCode::FORBIDDEN)
+            ));
+        }
+
+        let future = SystemTime::now() + Duration::from_secs(12);
+        let http_date = httpdate::fmt_http_date(future);
+        let parsed = parse_retry_after_value(&http_date).unwrap();
+        assert!(parsed <= MAX_RETRY_AFTER && parsed >= Duration::from_secs(8));
+
+        let mut rl_headers = std::collections::HashMap::new();
+        rl_headers.insert("retry-after".to_string(), http_date);
+        let rl_meta = ResponseMeta {
+            status: 429,
+            headers: rl_headers,
+            ..plain_meta
+        };
+        assert!(matches!(
+            classify_http_status(StatusCode::TOO_MANY_REQUESTS, &rl_meta, b"slow down"),
+            SessionError::RateLimited {
+                retry_after: Some(_)
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn refresh_does_not_retry_captcha_or_wrong_credentials() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingLoginTransport {
+            calls: AtomicUsize,
+            login_body: &'static [u8],
+            post_body: &'static [u8],
+        }
+
+        #[async_trait::async_trait]
+        impl Transport for CountingLoginTransport {
+            async fn get_text(
+                &self,
+                _url: &str,
+                _max_bytes: usize,
+            ) -> Result<crate::transport::TextResponse, TransportError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(crate::transport::TextResponse {
+                    meta: ResponseMeta {
+                        status: 200,
+                        headers: std::collections::HashMap::new(),
+                        final_url: "https://mirror/p/login".into(),
+                        content_length: None,
+                    },
+                    body: self.login_body.to_vec(),
+                })
+            }
+
+            async fn post_form_text(
+                &self,
+                _url: &str,
+                _form: &[(String, String)],
+                _max_bytes: usize,
+            ) -> Result<crate::transport::TextResponse, TransportError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(crate::transport::TextResponse {
+                    meta: ResponseMeta {
+                        status: 200,
+                        headers: std::collections::HashMap::new(),
+                        final_url: "https://mirror/p/login".into(),
+                        content_length: None,
+                    },
+                    body: self.post_body.to_vec(),
+                })
+            }
+
+            async fn get_stream(
+                &self,
+                _url: &str,
+                _headers: &[(String, String)],
+            ) -> Result<StreamResponse, TransportError> {
+                unreachable!()
+            }
+        }
+
+        let captcha_t = Arc::new(CountingLoginTransport {
+            calls: AtomicUsize::new(0),
+            login_body: b"<form><div class=\"cf-turnstile\"></div></form>",
+            post_body: b"",
+        });
+        let session =
+            Session::with_transport("https://mirror", Timeouts::default(), captcha_t.clone())
+                .unwrap();
+        let creds = ("u".to_string(), "p".to_string());
+        let err = session.refresh(0, &creds).await.unwrap_err();
+        assert!(matches!(err, SessionError::Captcha(_)));
+        assert_eq!(captcha_t.calls.load(Ordering::SeqCst), 1);
+
+        let rejected_t = Arc::new(CountingLoginTransport {
+            calls: AtomicUsize::new(0),
+            login_body: b"<form><input name=\"pass\"><input name=\"form_build_id\" value=\"f1\"><input name=\"form_id\" value=\"user_login\"></form>",
+            post_body: b"<form><input name=\"pass\"></form>",
+        });
+        let session =
+            Session::with_transport("https://mirror", Timeouts::default(), rejected_t.clone())
+                .unwrap();
+        let err = session.refresh(0, &creds).await.unwrap_err();
+        assert!(matches!(err, SessionError::LoginRejected));
+        assert_eq!(rejected_t.calls.load(Ordering::SeqCst), 2);
     }
     #[tokio::test]
     async fn search_uses_injected_transport() {
@@ -895,5 +1334,119 @@ mod tests {
         .err()
         .unwrap();
         assert!(!err.to_string().contains("SUPERSECRET"));
+    }
+
+    #[tokio::test]
+    async fn refresh_with_interaction_prompts_once_across_concurrent_tasks() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct PasswordCheckTransport;
+
+        #[async_trait::async_trait]
+        impl Transport for PasswordCheckTransport {
+            async fn get_text(
+                &self,
+                _url: &str,
+                _max_bytes: usize,
+            ) -> Result<crate::transport::TextResponse, TransportError> {
+                Ok(crate::transport::TextResponse {
+                    meta: ResponseMeta {
+                        status: 200,
+                        headers: std::collections::HashMap::new(),
+                        final_url: "https://mirror/p/login".into(),
+                        content_length: None,
+                    },
+                    body: b"<form><input name=\"pass\"><input name=\"form_build_id\" value=\"f1\"><input name=\"form_id\" value=\"user_login\"></form>".to_vec(),
+                })
+            }
+
+            async fn post_form_text(
+                &self,
+                _url: &str,
+                form: &[(String, String)],
+                _max_bytes: usize,
+            ) -> Result<crate::transport::TextResponse, TransportError> {
+                let ok = form
+                    .iter()
+                    .any(|(k, v)| k == "pass" && v == "good-password");
+                let body = if ok {
+                    b"<a href=\"/user/logout\">Exit</a>".to_vec()
+                } else {
+                    b"<form><input name=\"pass\"></form>".to_vec()
+                };
+                Ok(crate::transport::TextResponse {
+                    meta: ResponseMeta {
+                        status: 200,
+                        headers: std::collections::HashMap::new(),
+                        final_url: "https://mirror/p/login".into(),
+                        content_length: None,
+                    },
+                    body,
+                })
+            }
+
+            async fn get_stream(
+                &self,
+                _url: &str,
+                _headers: &[(String, String)],
+            ) -> Result<StreamResponse, TransportError> {
+                unreachable!()
+            }
+        }
+
+        struct MockInteraction {
+            prompts: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl Interaction for MockInteraction {
+            async fn prompt_credentials(
+                &self,
+                reason: AuthFailureReason,
+                current_user: Option<&str>,
+                attempt: u32,
+                max_attempts: u32,
+            ) -> Option<Credentials> {
+                self.prompts.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(reason, AuthFailureReason::WrongCredentials);
+                assert_eq!(current_user, Some("alice"));
+                assert_eq!(attempt, 1);
+                assert_eq!(max_attempts, 3);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Some(Credentials::new("alice", "good-password"))
+            }
+
+            async fn confirm_save_credentials(&self, _target: &str) -> bool {
+                false
+            }
+        }
+
+        let session = Arc::new(
+            Session::with_transport(
+                "https://mirror",
+                Timeouts::default(),
+                Arc::new(PasswordCheckTransport),
+            )
+            .unwrap(),
+        );
+        session
+            .update_credentials(Credentials::new("alice", "wrong-password"))
+            .await;
+        let interaction = Arc::new(MockInteraction {
+            prompts: AtomicUsize::new(0),
+        });
+
+        let s1 = Arc::clone(&session);
+        let i1 = Arc::clone(&interaction);
+        let s2 = Arc::clone(&session);
+        let i2 = Arc::clone(&interaction);
+        let (r1, r2) = tokio::join!(
+            tokio::spawn(async move { s1.refresh_with_interaction(0, i1.as_ref(), 3).await }),
+            tokio::spawn(async move { s2.refresh_with_interaction(0, i2.as_ref(), 3).await }),
+        );
+        assert!(r1.unwrap().is_ok());
+        assert!(r2.unwrap().is_ok());
+        assert_eq!(interaction.prompts.load(Ordering::SeqCst), 1);
+        assert_eq!(session.generation(), 1);
     }
 }

@@ -162,7 +162,7 @@ flibusta-rs 526549
 
 - Linux: `$XDG_CONFIG_HOME/flibusta-rs/config.toml` или `~/.config/flibusta-rs/config.toml`
 - macOS: `~/Library/Application Support/ru.3ergushonok.flibusta-rs/config.toml`
-- Windows: `%APPDATA%\3ergushonok\flibusta-rs\config.toml`
+- Windows: `%APPDATA%\3ergushonok\flibusta-rs\config\config.toml`
 
 Другой файл можно указать переменной `FLIBUSTA_CONFIG=/path/to/config.toml`.
 
@@ -471,6 +471,24 @@ flibusta-rs doctor --json
 | `src/store.rs` | Сканирование библиотеки по ID, блокировка `.flibusta.lock`, атомарная публикация |
 | `src/manifest.rs` | Разбор JSON / JSONL отчётов прошлых запусков для `--from-report` и `--check` |
 | `src/report.rs` | Структуры отчётов (`BookReport`, `CheckReport`, `Plan`, `Summary`, `FatalReport`) |
+
+---
+
+### Интерактивный TUI (`--features tui`)
+
+Опциональный терминальный интерфейс на `ratatui` + `crossterm` выключен по умолчанию, чтобы минимальный CLI-бинарник не увеличивался:
+
+```bash
+# Сборка и запуск с поддержкой TUI
+cargo build --release --locked --features tui
+flibusta-rs tui
+flibusta-rs --tui --report-file run.jsonl 526549
+```
+
+- При отсутствии TTY (pipe/CI) или `TERM=dumb` утилита автоматически работает в CLI-режиме; явный `--tui` или подкоманда `tui` без TTY завершаются с кодом `2`.
+- `--no-tui` принудительно отключает автозапуск TUI; `--report json`, `--dry-run`, `--check`, `setup` и `doctor` никогда не открывают TUI автоматически.
+- `--report-file <FILE>` сохраняет JSON/JSONL-отчёт в файл, не затрагивая `stdout` (alt-screen).
+- Горячие клавиши: `1..5` / `Tab` / `Shift+Tab` — вкладки (Очередь, Лог, Ошибки, Doctor, Настройки), `n` / `Enter` на вкладке «Очередь» — новая загрузка (введите ID книги, несколько ID через пробел или поисковый запрос), `j`/`k` (`↑`/`↓`) — навигация, `f` — фильтр лога (`All`/`Warn`/`Error`), `r`/`R` — повтор выбранной / всех `Retryable`-ошибок, `d` — запуск `doctor`, `s` — проверка и сохранение настроек, `q` / `Ctrl+C` — корректное завершение (повторный `Ctrl+C` — немедленный выход), `?` — справка.
 
 ---
 

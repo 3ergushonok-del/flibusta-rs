@@ -90,27 +90,110 @@ pub fn library_dir(library: Option<&Path>) -> PathBuf {
 }
 
 /// То же с учётом `FLIBUSTA_LIBRARY` и `config.toml` (для `--check`).
+/// При чтении `config.toml` разбирается только ключ `library`, чтобы невалидные
+/// сетевые настройки (`base_url`/`proxy`) не ломали оффлайн-аудит.
 pub fn library_dir_configured(library: Option<&Path>) -> Result<PathBuf, ConfigError> {
+    let env = |key: &str| std::env::var(key).ok();
+    let config_path = crate::settings::config_path(&env);
+    library_dir_configured_with(
+        library,
+        env,
+        std::env::home_dir().as_deref(),
+        config_path.as_deref(),
+    )
+}
+
+fn library_dir_configured_with<E: Fn(&str) -> Option<String>>(
+    library: Option<&Path>,
+    env: E,
+    home: Option<&Path>,
+    config_path: Option<&Path>,
+) -> Result<PathBuf, ConfigError> {
     if let Some(library) = library {
         return Ok(library.to_path_buf());
     }
-    let env = |key: &str| std::env::var(key).ok();
     let env_library = env("FLIBUSTA_LIBRARY");
     if let Some(env_library) = env_library.filter(|value| !value.trim().is_empty()) {
         return Ok(PathBuf::from(env_library));
     }
-    let config_path = crate::settings::config_path(&env);
-    let file_config = match &config_path {
-        Some(path) => crate::settings::load_file_config(path)?,
+    let cfg_library = match config_path {
+        Some(path) => load_library_from_config(path)?,
         None => None,
     };
-    let cfg_library = file_config.as_ref().and_then(|c| c.library.as_deref());
-    Ok(resolve_library(
-        None,
-        None,
-        cfg_library,
-        std::env::home_dir().as_deref(),
-    ))
+    Ok(resolve_library(None, None, cfg_library.as_deref(), home))
+}
+
+fn read_config_text(path: &Path) -> Result<Option<String>, ConfigError> {
+    let path_text = path.display().to_string();
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(source) => {
+            return Err(ConfigError::ConfigIo {
+                path: path_text,
+                source,
+            })
+        }
+    };
+    if meta.is_dir() {
+        return Err(ConfigError::ConfigIo {
+            path: path_text,
+            source: std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "ожидался файл, а не каталог",
+            ),
+        });
+    }
+    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::ConfigIo {
+        path: path_text,
+        source,
+    })?;
+    Ok(Some(text))
+}
+
+fn load_file_config_with_bom(
+    path: &Path,
+) -> Result<Option<crate::settings::FileConfig>, ConfigError> {
+    let Some(text) = read_config_text(path)? else {
+        return Ok(None);
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    crate::settings::parse_file_config(path, text).map(Some)
+}
+
+fn load_library_from_config(path: &Path) -> Result<Option<String>, ConfigError> {
+    let Some(text) = read_config_text(path)? else {
+        return Ok(None);
+    };
+    let path_text = path.display().to_string();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let table: toml::Table = toml::from_str(text).map_err(|error| ConfigError::ConfigParse {
+        path: path_text.clone(),
+        message: format!("некорректный TOML: {}", error.message()),
+    })?;
+    let Some(value) = table.get("library") else {
+        return Ok(None);
+    };
+    let raw = value.as_str().ok_or_else(|| ConfigError::ConfigValue {
+        path: path_text.clone(),
+        key: "library".to_string(),
+        reason: "ожидается строка".to_string(),
+    })?;
+    if raw.trim().is_empty() {
+        return Err(ConfigError::ConfigValue {
+            path: path_text,
+            key: "library".to_string(),
+            reason: "путь библиотеки не должен быть пустым".to_string(),
+        });
+    }
+    if raw.contains('\0') {
+        return Err(ConfigError::ConfigValue {
+            path: path_text,
+            key: "library".to_string(),
+            reason: "путь библиотеки содержит NUL".to_string(),
+        });
+    }
+    Ok(Some(raw.to_string()))
 }
 
 fn library_dir_with_home(library: Option<&Path>, home: Option<&Path>) -> PathBuf {
@@ -222,7 +305,7 @@ impl Config {
         config_path: Option<&Path>,
     ) -> Result<Self, ConfigError> {
         let file_config = match config_path {
-            Some(path) => crate::settings::load_file_config(path)?,
+            Some(path) => load_file_config_with_bom(path)?,
             None => None,
         };
         let cfg_base = file_config.as_ref().and_then(|c| c.base_url.as_deref());
@@ -428,18 +511,19 @@ pub fn resolve_library(
 }
 
 /// Разбор cred-файла формата `KEY=value` (по строке на пару).
+/// Ведущие и хвостовые пробелы в `FLIBUSTA_PASS` сохраняются.
 pub fn parse_creds(text: &str) -> Option<(String, String)> {
     let mut user = None;
     let mut pass = None;
     for line in text.trim_start_matches('\u{feff}').lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
         if let Some((k, v)) = line.split_once('=') {
             match k.trim() {
                 "FLIBUSTA_USER" => user = Some(v.trim().to_string()),
-                "FLIBUSTA_PASS" => pass = Some(v.trim().to_string()),
+                "FLIBUSTA_PASS" => pass = Some(v.to_string()),
                 _ => {}
             }
         }
@@ -451,6 +535,14 @@ pub fn parse_creds(text: &str) -> Option<(String, String)> {
 }
 
 pub fn load_creds(path: &Path) -> Result<(String, String), ConfigError> {
+    load_creds_with_events(path, None)
+}
+
+/// Вариант [`load_creds`] с отправкой предупреждения о правах через [`crate::events::EventSink`].
+pub fn load_creds_with_events(
+    path: &Path,
+    events: Option<&dyn crate::events::EventSink>,
+) -> Result<(String, String), ConfigError> {
     if path.as_os_str().is_empty() {
         return Err(ConfigError::CredMissing(
             "~/.flibusta.cred (домашняя директория не определена)".to_string(),
@@ -461,13 +553,24 @@ pub fn load_creds(path: &Path) -> Result<(String, String), ConfigError> {
         use std::os::unix::fs::PermissionsExt;
         if let Ok(meta) = std::fs::metadata(path) {
             if meta.permissions().mode() & 0o077 != 0 {
-                eprintln!(
-                    "предупреждение: {} доступен другим пользователям; рекомендуется chmod 600",
+                let message = format!(
+                    "{} доступен другим пользователям; рекомендуется chmod 600",
                     path.display()
                 );
+                if let Some(sink) = events {
+                    sink.emit(crate::events::RunEvent::Warning {
+                        code: crate::errors::ErrorCode::PermissionDenied,
+                        message,
+                        hint: Some("выполните chmod 600 на файле учётных данных".to_string()),
+                    });
+                } else {
+                    eprintln!("предупреждение: {message}");
+                }
             }
         }
     }
+    #[cfg(not(unix))]
+    let _ = events;
     let text = std::fs::read_to_string(path).map_err(|source| {
         let path = path.display().to_string();
         if source.kind() == std::io::ErrorKind::NotFound {
@@ -778,5 +881,104 @@ mod tests {
         assert!(cfg.cred_explicit);
         assert_eq!(cfg.proxy, None);
         assert_eq!(cfg.base_url, "http://127.0.0.1:8080");
+    }
+
+    #[test]
+    fn parse_creds_preserves_leading_and_trailing_password_spaces() {
+        let text = "FLIBUSTA_USER=alice\nFLIBUSTA_PASS= secret \n";
+        assert_eq!(
+            parse_creds(text),
+            Some(("alice".to_string(), " secret ".to_string()))
+        );
+        let text_crlf = "FLIBUSTA_USER=alice\r\nFLIBUSTA_PASS=  pw with spaces  \r\n";
+        assert_eq!(
+            parse_creds(text_crlf),
+            Some(("alice".to_string(), "  pw with spaces  ".to_string()))
+        );
+        assert_eq!(
+            parse_creds("FLIBUSTA_USER=alice\nFLIBUSTA_PASS=a=b \n"),
+            Some(("alice".to_string(), "a=b ".to_string()))
+        );
+    }
+
+    #[test]
+    fn config_file_with_utf8_bom_is_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(
+            dir.path(),
+            "\u{feff}base_url = \"https://bom-mirror.example/\"\nlibrary = \"/bom/Books\"\n",
+        );
+        let cfg = Config::from_options_with_env_home_and_config(
+            None,
+            None,
+            None,
+            None,
+            |_: &str| None,
+            Some(dir.path().to_path_buf()),
+            Some(&path),
+        )
+        .unwrap();
+        assert_eq!(cfg.base_url, "https://bom-mirror.example");
+        assert_eq!(cfg.library, Path::new("/bom/Books"));
+    }
+
+    #[test]
+    fn library_dir_configured_ignores_invalid_network_keys_and_accepts_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_config(
+            dir.path(),
+            "\u{feff}base_url = \"ftp://bad-mirror\"\nproxy = \"ftp://user:SECRET@bad:21\"\nlibrary = \"/cfg/Books\"\n",
+        );
+        let resolved =
+            library_dir_configured_with(None, |_| None, Some(dir.path()), Some(&path)).unwrap();
+        assert_eq!(resolved, Path::new("/cfg/Books"));
+
+        // Отсутствие library в конфиге с битыми сетевыми ключами откатывается на ~/Books.
+        let path_no_lib = write_config(
+            dir.path(),
+            "base_url = \"not-a-url\"\nproxy = \"not-a-proxy\"\n",
+        );
+        let resolved =
+            library_dir_configured_with(None, |_| None, Some(dir.path()), Some(&path_no_lib))
+                .unwrap();
+        assert_eq!(resolved, dir.path().join("Books"));
+
+        // Невалидный сам library всё ещё возвращается как ошибка.
+        let path_bad_lib = write_config(dir.path(), "library = \"  \"\n");
+        assert!(
+            library_dir_configured_with(None, |_| None, Some(dir.path()), Some(&path_bad_lib))
+                .is_err()
+        );
+
+        // Невалидный TOML всё ещё возвращается как ошибка, без утечки секрета.
+        let path_bad_toml = write_config(dir.path(), "proxy = \"SUPERSECRET\n");
+        let err =
+            library_dir_configured_with(None, |_| None, Some(dir.path()), Some(&path_bad_toml))
+                .unwrap_err()
+                .to_string();
+        assert!(!err.contains("SUPERSECRET"), "{err}");
+    }
+
+    #[test]
+    fn load_creds_with_events_keeps_existing_behavior() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("creds");
+        std::fs::write(&path, "FLIBUSTA_USER=alice\nFLIBUSTA_PASS= secret \n").unwrap();
+        #[cfg(unix)]
+        let (sink, mut rx) = crate::events::ChannelEventSink::channel(4);
+        #[cfg(not(unix))]
+        let (sink, _rx) = crate::events::ChannelEventSink::channel(4);
+        let pair = load_creds_with_events(&path, Some(&sink)).unwrap();
+        assert_eq!(pair, ("alice".to_string(), " secret ".to_string()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let _ = load_creds_with_events(&path, Some(&sink)).unwrap();
+            assert!(matches!(
+                rx.try_recv(),
+                Some(crate::events::RunEvent::Warning { .. })
+            ));
+        }
     }
 }

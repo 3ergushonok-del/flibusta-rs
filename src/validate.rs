@@ -3,6 +3,7 @@
 use std::{
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek, Write},
+    path::Path,
 };
 
 use xml::reader::{ParserConfig2, XmlEvent};
@@ -57,6 +58,26 @@ pub struct Book {
     pub metadata: Metadata,
 }
 
+/// Подготовленный к публикации файл книги (результат [`extract_book_in`]).
+#[allow(dead_code)]
+pub struct StagedFile {
+    pub temp: tempfile::NamedTempFile,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+#[allow(dead_code)]
+pub enum BookPayload {
+    File(File),
+    Staged(StagedFile),
+}
+
+#[allow(dead_code)]
+pub struct StagedBook {
+    pub payload: BookPayload,
+    pub metadata: Metadata,
+}
+
 pub(crate) fn is_zip_magic(head: &[u8]) -> bool {
     matches!(
         head.get(..4),
@@ -86,11 +107,40 @@ pub fn extract_book(mut payload: File) -> Result<Book, ValidateError> {
         return Err(ValidateError::NotABook);
     }
     if is_zip_magic(head) {
-        return extract_from_zip(reader);
+        let staged = extract_from_zip(reader, None)?;
+        let BookPayload::File(file) = staged.payload else {
+            unreachable!("extract_book without target_dir always returns BookPayload::File");
+        };
+        return Ok(Book {
+            file,
+            metadata: staged.metadata,
+        });
     }
     let file = reader.into_inner();
     let metadata = inspect_file(&file)?;
     Ok(Book { file, metadata })
+}
+
+/// Как [`extract_book`], но для ZIP-архивов распаковывает `.fb2` напрямую во
+/// временный файл внутри `target_dir` (без записи в `%TEMP%` и с расчётом SHA-256
+/// за один проход), чтобы публикация в `store` обошлась без лишней копии.
+#[allow(dead_code)]
+pub fn extract_book_in(mut payload: File, target_dir: &Path) -> Result<StagedBook, ValidateError> {
+    payload.rewind()?;
+    let mut reader = BufReader::new(payload);
+    let head = reader.fill_buf()?;
+    if head.is_empty() {
+        return Err(ValidateError::NotABook);
+    }
+    if is_zip_magic(head) {
+        return extract_from_zip(reader, Some(target_dir));
+    }
+    let file = reader.into_inner();
+    let metadata = inspect_file(&file)?;
+    Ok(StagedBook {
+        payload: BookPayload::File(file),
+        metadata,
+    })
 }
 
 /// Полный XML-прогон одного файла: кодировки + метаданные. Используется и для
@@ -177,13 +227,44 @@ fn windows_1251_decl_end(head: &[u8]) -> Option<usize> {
     matches_1251.then_some(bom_len + ws_len + 5 + decl_close + 2)
 }
 
-fn copy_zip_entry(
+enum ZipTemp {
+    Anonymous(File),
+    Named(tempfile::NamedTempFile),
+}
+
+impl ZipTemp {
+    fn create(target_dir: Option<&Path>) -> io::Result<Self> {
+        match target_dir {
+            Some(dir) => crate::store::temporary_file_in(dir).map(Self::Named),
+            None => tempfile::tempfile().map(Self::Anonymous),
+        }
+    }
+
+    fn as_file(&self) -> &File {
+        match self {
+            Self::Anonymous(f) => f,
+            Self::Named(t) => t.as_file(),
+        }
+    }
+
+    fn as_file_mut(&mut self) -> &mut File {
+        match self {
+            Self::Anonymous(f) => f,
+            Self::Named(t) => t.as_file_mut(),
+        }
+    }
+}
+
+fn copy_zip_entry_hashed(
     mut entry: impl Read,
     dest: &mut File,
     max_read: u64,
-) -> Result<u64, ValidateError> {
+    compute_sha256: bool,
+) -> Result<(u64, Option<String>), ValidateError> {
+    use sha2::Digest;
     let mut buf = [0u8; 64 * 1024];
     let mut total = 0u64;
+    let mut hasher = compute_sha256.then(sha2::Sha256::new);
     loop {
         let remaining = max_read.saturating_sub(total);
         if remaining == 0 {
@@ -197,21 +278,35 @@ fn copy_zip_entry(
             break;
         }
         dest.write_all(&buf[..read]).map_err(ValidateError::Io)?;
+        if let Some(h) = &mut hasher {
+            h.update(&buf[..read]);
+        }
         total += read as u64;
     }
-    Ok(total)
+    let sha256 = hasher.map(crate::store::format_sha256_hex);
+    Ok((total, sha256))
 }
 
-fn extract_from_zip(reader: BufReader<File>) -> Result<Book, ValidateError> {
-    extract_from_zip_with_limits(reader, MAX_ZIP_ENTRIES, MAX_FB2_BYTES, MAX_ZIP_TOTAL_BYTES)
+fn extract_from_zip(
+    reader: BufReader<File>,
+    target_dir: Option<&Path>,
+) -> Result<StagedBook, ValidateError> {
+    extract_from_zip_with_limits(
+        reader,
+        target_dir,
+        MAX_ZIP_ENTRIES,
+        MAX_FB2_BYTES,
+        MAX_ZIP_TOTAL_BYTES,
+    )
 }
 
 fn extract_from_zip_with_limits(
     reader: BufReader<File>,
+    target_dir: Option<&Path>,
     max_entries: usize,
     max_fb2_bytes: u64,
     max_total_bytes: u64,
-) -> Result<Book, ValidateError> {
+) -> Result<StagedBook, ValidateError> {
     let mut archive = zip::ZipArchive::new(reader)?;
     if archive.len() > max_entries {
         return Err(ValidateError::TooLarge);
@@ -263,29 +358,42 @@ fn extract_from_zip_with_limits(
         if entry.size() > limit {
             return Err(ValidateError::TooLarge);
         }
-        let mut file = tempfile::tempfile()?;
-        match copy_zip_entry(entry, &mut file, limit + 1) {
-            Ok(copied) => {
-                total_unpacked = total_unpacked.saturating_add(copied);
-                if copied > max_fb2_bytes {
-                    saw_too_large = true;
-                    if total_unpacked > max_total_bytes {
+        let mut temp = ZipTemp::create(target_dir)?;
+        let (copied, sha256) =
+            match copy_zip_entry_hashed(entry, temp.as_file_mut(), limit + 1, target_dir.is_some())
+            {
+                Ok((copied, sha256)) => {
+                    total_unpacked = total_unpacked.saturating_add(copied);
+                    if copied > max_fb2_bytes {
+                        saw_too_large = true;
+                        if total_unpacked > max_total_bytes {
+                            return Err(ValidateError::TooLarge);
+                        }
+                        continue;
+                    }
+                    if copied > remaining || total_unpacked > max_total_bytes {
                         return Err(ValidateError::TooLarge);
                     }
+                    (copied, sha256)
+                }
+                Err(ValidateError::Io(error)) => return Err(ValidateError::Io(error)),
+                Err(error) => {
+                    last_error = Some(error);
                     continue;
                 }
-                if copied > remaining || total_unpacked > max_total_bytes {
-                    return Err(ValidateError::TooLarge);
-                }
+            };
+        match inspect_file(temp.as_file()) {
+            Ok(metadata) => {
+                let payload = match temp {
+                    ZipTemp::Anonymous(file) => BookPayload::File(file),
+                    ZipTemp::Named(named) => BookPayload::Staged(StagedFile {
+                        temp: named,
+                        bytes: copied,
+                        sha256: sha256.unwrap_or_default(),
+                    }),
+                };
+                return Ok(StagedBook { payload, metadata });
             }
-            Err(ValidateError::Io(error)) => return Err(ValidateError::Io(error)),
-            Err(error) => {
-                last_error = Some(error);
-                continue;
-            }
-        }
-        match inspect_file(&file) {
-            Ok(metadata) => return Ok(Book { file, metadata }),
             Err(error) => last_error = Some(error),
         }
     }
@@ -648,6 +756,7 @@ mod tests {
         ]);
         let err = extract_from_zip_with_limits(
             BufReader::new(many),
+            None,
             2,
             MAX_FB2_BYTES,
             MAX_ZIP_TOTAL_BYTES,
@@ -665,6 +774,7 @@ mod tests {
         ]);
         let err = extract_from_zip_with_limits(
             BufReader::new(bomb),
+            None,
             MAX_ZIP_ENTRIES,
             MAX_FB2_BYTES,
             (broken_fb2.len() * 2) as u64,
@@ -787,5 +897,19 @@ mod tests {
         }
         let err = extract_book(file(&raw)).err().unwrap();
         assert!(matches!(err, ValidateError::NoFb2InArchive));
+    }
+
+    #[test]
+    fn extract_book_in_stages_zip_in_target_dir_with_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = zip_with("book.fb2", GOOD_FB2);
+        let staged = extract_book_in(archive, dir.path()).unwrap();
+        assert_eq!(staged.metadata.title.as_deref(), Some("Серия-книга"));
+        let BookPayload::Staged(file) = staged.payload else {
+            panic!("expected staged payload for ZIP");
+        };
+        assert_eq!(file.bytes, GOOD_FB2.len() as u64);
+        assert_eq!(file.sha256.len(), 64);
+        assert_eq!(file.temp.path().parent(), Some(dir.path()));
     }
 }

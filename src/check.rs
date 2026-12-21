@@ -37,12 +37,28 @@ fn check_one(id: u64, stored: Option<&store::StoredBook>) -> CheckBook {
                     status: CheckStatus::Present,
                     path: Some(path_str),
                     error: None,
+                    error_kind: None,
                 },
+                Err(error @ validate::ValidateError::Io(_)) => {
+                    // Временная I/O-ошибка (блокировка AV/ридером, права) получает
+                    // статус `io_error` вместо `invalid`, чтобы `--from-report` не
+                    // перекачивал и не перезаписывал потенциально целую книгу.
+                    let msg = format!("ошибка чтения (I/O): {error}");
+                    eprintln!("предупреждение: книга {id} ({path_str}): {msg}");
+                    CheckBook {
+                        id,
+                        status: CheckStatus::IoError,
+                        path: Some(path_str),
+                        error: Some(msg),
+                        error_kind: Some(ErrorKind::Storage),
+                    }
+                }
                 Err(error) => CheckBook {
                     id,
                     status: CheckStatus::Invalid,
                     path: Some(path_str),
                     error: Some(error.to_string()),
+                    error_kind: Some(error.kind()),
                 },
             }
         }
@@ -51,6 +67,7 @@ fn check_one(id: u64, stored: Option<&store::StoredBook>) -> CheckBook {
             status: CheckStatus::Missing,
             path: None,
             error: None,
+            error_kind: None,
         },
     }
 }
@@ -154,24 +171,25 @@ pub(crate) fn run_check(
         books.extend(results.into_iter().flatten());
     }
 
-    let present = books
-        .iter()
-        .filter(|b| b.status == CheckStatus::Present)
-        .count();
-    let missing = books
-        .iter()
-        .filter(|b| b.status == CheckStatus::Missing)
-        .count();
-    let invalid = books
-        .iter()
-        .filter(|b| b.status == CheckStatus::Invalid)
-        .count();
+    let mut present = 0usize;
+    let mut missing = 0usize;
+    let mut invalid = 0usize;
+    let mut io_errors = 0usize;
+    for book in &books {
+        match book.status {
+            CheckStatus::Present => present += 1,
+            CheckStatus::Missing => missing += 1,
+            CheckStatus::Invalid => invalid += 1,
+            CheckStatus::IoError => io_errors += 1,
+        }
+    }
     let report = CheckReport {
         mode: "check",
         total: books.len(),
         present,
         missing,
         invalid,
+        io_errors,
         books,
     };
     let code = report.exit_code();
@@ -192,6 +210,7 @@ pub(crate) fn run_check(
                 present: report.present,
                 missing: report.missing,
                 invalid: report.invalid,
+                io_errors: report.io_errors,
             },
         )?;
     }
@@ -301,5 +320,41 @@ mod tests {
         assert_eq!(code, 0);
         let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(value["present"], 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn check_does_not_mark_locked_file_as_invalid() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("A — T [flibusta-42].fb2");
+        std::fs::write(&path, VALID_FB2).unwrap();
+        // Эксклюзивная блокировка без share_mode имитирует антивирус/ридер.
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let cli = Cli::parse_from([
+            "flibusta-rs",
+            "--library",
+            dir.path().to_str().unwrap(),
+            "--check",
+            "--report",
+            "json",
+        ]);
+        let mut out = Vec::new();
+        let code = run_check(dir.path(), &cli, &[], &mut out).unwrap();
+        assert_eq!(code, 1);
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["invalid"], 0);
+        assert_eq!(value["present"], 0);
+        assert_eq!(value["io_errors"], 1);
+        assert_eq!(value["books"][0]["status"], "io_error");
+        assert_eq!(value["books"][0]["error_kind"], "storage");
+        assert!(value["books"][0]["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("I/O")));
     }
 }

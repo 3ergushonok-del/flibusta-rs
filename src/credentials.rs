@@ -6,14 +6,37 @@
 //! Пароли и содержимое cred-файлов никогда не попадают в сообщения об ошибках.
 
 use std::{
-    fs, io,
+    fmt, fs, io,
     path::{Path, PathBuf},
     sync::Mutex,
 };
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
-use crate::{config, settings::write_atomic_private};
+use crate::{
+    config,
+    errors::{classify_io_error, error_hint, ErrorCode},
+    events::{EventSink, RunEvent},
+    settings::write_atomic_private,
+};
+
+fn emit_warning(
+    events: Option<&dyn EventSink>,
+    code: ErrorCode,
+    message: String,
+    hint: Option<String>,
+) {
+    if let Some(sink) = events {
+        sink.emit(RunEvent::Warning {
+            code,
+            message,
+            hint,
+        });
+    } else {
+        eprintln!("предупреждение: {message}");
+    }
+}
 
 pub const KEYRING_SERVICE: &str = "flibusta-rs";
 pub const KEYRING_ACCOUNT: &str = "default";
@@ -59,6 +82,45 @@ impl CredentialError {
             Self::KeyringUnavailable(_) | Self::KeyringWrite(_) | Self::KeyringDelete(_)
         )
     }
+
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::Missing(_) => ErrorCode::CredentialsMissing,
+            Self::Incomplete(_) | Self::InvalidValue => ErrorCode::ConfigInvalid,
+            Self::KeyringUnavailable(_) | Self::KeyringWrite(_) | Self::KeyringDelete(_) => {
+                ErrorCode::KeyringUnavailable
+            }
+            Self::KeyringFormat => ErrorCode::KeyringFormat,
+            Self::Io { source, .. } | Self::WriteIo { source, .. } => {
+                classify_io_error(source).to_error_code()
+            }
+        }
+    }
+}
+
+/// Предупреждение о деградации источника учётных данных (например, fallback с keyring).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialWarning {
+    pub code: ErrorCode,
+    pub message: String,
+    pub hint: Option<String>,
+}
+
+impl CredentialWarning {
+    fn from_keyring_error(error: &CredentialError) -> Self {
+        let code = error.error_code();
+        Self {
+            code,
+            message: format!("{error}; использован запасной файл учётных данных"),
+            hint: error_hint(code).map(str::to_string),
+        }
+    }
+}
+
+impl fmt::Display for CredentialWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.message)
+    }
 }
 
 /// Откуда взяты эффективные учётные данные.
@@ -96,13 +158,69 @@ pub trait CredentialStore: Send + Sync {
     fn delete(&self) -> Result<(), CredentialError>;
 }
 
+/// Учётные данные в защищённом контейнере: пароль зануляется при drop и скрыт в `Debug`.
+pub struct Credentials {
+    username: String,
+    password: Zeroizing<String>,
+}
+
+impl Credentials {
+    pub fn new(username: impl Into<String>, password: impl Into<String>) -> Self {
+        Self {
+            username: username.into(),
+            password: Zeroizing::new(password.into()),
+        }
+    }
+
+    pub fn username(&self) -> &str {
+        &self.username
+    }
+
+    pub fn password(&self) -> &str {
+        &self.password
+    }
+
+    pub fn password_zeroizing(&self) -> &Zeroizing<String> {
+        &self.password
+    }
+
+    pub fn pair(&self) -> (String, String) {
+        (self.username.clone(), (*self.password).clone())
+    }
+
+    pub fn into_parts(self) -> (String, Zeroizing<String>) {
+        (self.username, self.password)
+    }
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credentials")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Учётные данные, успешно прочитанные из выбранного источника.
 ///
-/// Намеренно не реализует `Debug`, чтобы пароль не утёк в логи через `{:?}`.
+/// Пароль хранится в `Zeroizing<String>`, а `Debug` маскирует его как `"[REDACTED]"`.
 pub struct LoadedCredentials {
     username: String,
-    password: String,
+    password: Zeroizing<String>,
     pub source: CredentialSource,
+    pub warnings: Vec<CredentialWarning>,
+}
+
+impl fmt::Debug for LoadedCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LoadedCredentials")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("source", &self.source)
+            .field("warnings", &self.warnings)
+            .finish()
+    }
 }
 
 impl LoadedCredentials {
@@ -114,12 +232,31 @@ impl LoadedCredentials {
         &self.password
     }
 
+    pub fn password_zeroizing(&self) -> &Zeroizing<String> {
+        &self.password
+    }
+
+    pub fn credentials(&self) -> Credentials {
+        Credentials {
+            username: self.username.clone(),
+            password: self.password.clone(),
+        }
+    }
+
     pub fn pair(&self) -> (String, String) {
-        (self.username.clone(), self.password.clone())
+        (self.username.clone(), (*self.password).clone())
     }
 
     pub fn into_pair(self) -> (String, String) {
-        (self.username, self.password)
+        (self.username, (*self.password).clone())
+    }
+
+    pub fn warnings(&self) -> &[CredentialWarning] {
+        &self.warnings
+    }
+
+    pub fn keyring_warning(&self) -> Option<&CredentialWarning> {
+        self.warnings.first()
     }
 }
 
@@ -151,10 +288,11 @@ impl FileStore {
     pub fn path(&self) -> &Path {
         &self.path
     }
-}
 
-impl CredentialStore for FileStore {
-    fn load(&self) -> Result<Option<(String, String)>, CredentialError> {
+    pub fn load_with_events(
+        &self,
+        events: Option<&dyn EventSink>,
+    ) -> Result<Option<(String, String)>, CredentialError> {
         if self.path.as_os_str().is_empty() {
             return Err(CredentialError::Missing(
                 "~/.flibusta.cred (домашняя директория не определена)".to_string(),
@@ -175,14 +313,19 @@ impl CredentialStore for FileStore {
         {
             use std::os::unix::fs::PermissionsExt;
             if meta.permissions().mode() & 0o077 != 0 {
-                eprintln!(
-                    "предупреждение: {} доступен другим пользователям; рекомендуется chmod 600",
-                    self.path.display()
+                emit_warning(
+                    events,
+                    ErrorCode::PermissionDenied,
+                    format!(
+                        "{} доступен другим пользователям; рекомендуется chmod 600",
+                        self.path.display()
+                    ),
+                    Some("выполните chmod 600 на файле учётных данных".to_string()),
                 );
             }
         }
         #[cfg(not(unix))]
-        let _ = meta;
+        let _ = (meta, events);
         let text = fs::read_to_string(&self.path).map_err(|source| CredentialError::Io {
             path: path_text.clone(),
             source,
@@ -190,6 +333,12 @@ impl CredentialStore for FileStore {
         config::parse_creds(&text)
             .map(Some)
             .ok_or(CredentialError::Incomplete(path_text))
+    }
+}
+
+impl CredentialStore for FileStore {
+    fn load(&self) -> Result<Option<(String, String)>, CredentialError> {
+        self.load_with_events(None)
     }
 
     fn save(&self, username: &str, password: &str) -> Result<(), CredentialError> {
@@ -248,15 +397,16 @@ impl CredentialStore for KeyringStore {
     fn load(&self) -> Result<Option<(String, String)>, CredentialError> {
         let entry = Self::entry()?;
         let raw = match entry.get_password() {
-            Ok(raw) => raw,
+            Ok(raw) => Zeroizing::new(raw),
             Err(keyring::Error::NoEntry) => return Ok(None),
             Err(error) => return Err(CredentialError::KeyringUnavailable(error.to_string())),
         };
         let payload: KeyringPayload =
             serde_json::from_str(&raw).map_err(|_| CredentialError::KeyringFormat)?;
-        validate_credential_parts(&payload.username, &payload.password)
+        let password = Zeroizing::new(payload.password);
+        validate_credential_parts(&payload.username, &password)
             .map_err(|_| CredentialError::KeyringFormat)?;
-        Ok(Some((payload.username, payload.password)))
+        Ok(Some((payload.username, (*password).clone())))
     }
 
     fn save(&self, username: &str, password: &str) -> Result<(), CredentialError> {
@@ -370,39 +520,73 @@ impl CredentialStore for MemoryStore {
 
 /// Читает учётные данные по приоритету `--cred` > keyring > легаси-файл.
 ///
-/// Ошибки/отсутствие записи в keyring не блокируют старый файл: на машинах без
-/// Secret Service пользователи должны продолжать работать как раньше.
+/// Сбои keyring не проглатываются: при наличии легаси-файла возвращается
+/// предупреждение в `LoadedCredentials::warnings`, а при отсутствии файла —
+/// сама ошибка keyring (с подсказкой про `--credential-store file`).
 pub fn load_credentials(
     explicit: Option<&Path>,
     legacy: &Path,
     keyring: &dyn CredentialStore,
 ) -> Result<LoadedCredentials, CredentialError> {
+    load_credentials_with_events(explicit, legacy, keyring, None)
+}
+
+/// Вариант [`load_credentials`] с маршрутизацией предупреждений через [`EventSink`].
+pub fn load_credentials_with_events(
+    explicit: Option<&Path>,
+    legacy: &Path,
+    keyring: &dyn CredentialStore,
+    events: Option<&dyn EventSink>,
+) -> Result<LoadedCredentials, CredentialError> {
     if let Some(path) = explicit {
         let store = FileStore::new(path);
-        return match store.load()? {
+        return match store.load_with_events(events)? {
             Some((username, password)) => Ok(LoadedCredentials {
                 username,
-                password,
+                password: Zeroizing::new(password),
                 source: CredentialSource::ExplicitFile(path.to_path_buf()),
+                warnings: Vec::new(),
             }),
             None => Err(CredentialError::Missing(path.display().to_string())),
         };
     }
-    if let Ok(Some((username, password))) = keyring.load() {
-        return Ok(LoadedCredentials {
-            username,
-            password,
-            source: CredentialSource::Keyring,
-        });
-    }
+    let keyring_error = match keyring.load() {
+        Ok(Some((username, password))) => {
+            return Ok(LoadedCredentials {
+                username,
+                password: Zeroizing::new(password),
+                source: CredentialSource::Keyring,
+                warnings: Vec::new(),
+            });
+        }
+        Ok(None) => None,
+        Err(error) => Some(error),
+    };
     let legacy_store = FileStore::new(legacy);
-    match legacy_store.load()? {
-        Some((username, password)) => Ok(LoadedCredentials {
-            username,
-            password,
-            source: CredentialSource::LegacyFile(legacy.to_path_buf()),
-        }),
-        None => {
+    match legacy_store.load_with_events(events) {
+        Ok(Some((username, password))) => {
+            let mut warnings = Vec::new();
+            if let Some(error) = keyring_error {
+                let warning = CredentialWarning::from_keyring_error(&error);
+                emit_warning(
+                    events,
+                    warning.code,
+                    warning.message.clone(),
+                    warning.hint.clone(),
+                );
+                warnings.push(warning);
+            }
+            Ok(LoadedCredentials {
+                username,
+                password: Zeroizing::new(password),
+                source: CredentialSource::LegacyFile(legacy.to_path_buf()),
+                warnings,
+            })
+        }
+        Ok(None) => {
+            if let Some(error) = keyring_error {
+                return Err(error);
+            }
             if legacy.as_os_str().is_empty() {
                 Err(CredentialError::Missing(
                     "~/.flibusta.cred (домашняя директория не определена)".to_string(),
@@ -410,6 +594,18 @@ pub fn load_credentials(
             } else {
                 Err(CredentialError::Missing(legacy.display().to_string()))
             }
+        }
+        Err(legacy_error) => {
+            if let Some(error) = keyring_error {
+                let code = error.error_code();
+                emit_warning(
+                    events,
+                    code,
+                    error.to_string(),
+                    error_hint(code).map(str::to_string),
+                );
+            }
+            Err(legacy_error)
         }
     }
 }
@@ -468,6 +664,77 @@ mod tests {
         let loaded = load_credentials(None, &legacy, &keyring).unwrap();
         assert_eq!(loaded.username(), "legacy-user");
         assert_eq!(loaded.source, CredentialSource::LegacyFile(legacy));
+        assert_eq!(loaded.warnings().len(), 1);
+        assert_eq!(loaded.warnings()[0].code, ErrorCode::KeyringUnavailable);
+    }
+
+    #[test]
+    fn keyring_unavailable_without_legacy_returns_keyring_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = dir.path().join("missing.cred");
+        let err = load_credentials(None, &legacy, &MemoryStore::unavailable())
+            .err()
+            .unwrap();
+        assert!(matches!(err, CredentialError::KeyringUnavailable(_)));
+        assert_eq!(err.error_code(), ErrorCode::KeyringUnavailable);
+        let hint = error_hint(err.error_code()).unwrap();
+        assert!(hint.contains("--credential-store file"), "{hint}");
+    }
+
+    #[test]
+    fn keyring_format_error_surfaces_with_and_without_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.cred");
+        let err = load_credentials(None, &missing, &MemoryStore::new().fail_load())
+            .err()
+            .unwrap();
+        assert!(matches!(err, CredentialError::KeyringFormat));
+        assert_eq!(err.error_code(), ErrorCode::KeyringFormat);
+
+        let legacy = legacy_file(dir.path(), "legacy-user", "legacy-pass");
+        let loaded = load_credentials(None, &legacy, &MemoryStore::new().fail_load()).unwrap();
+        assert_eq!(loaded.source, CredentialSource::LegacyFile(legacy));
+        assert_eq!(loaded.warnings().len(), 1);
+        assert_eq!(loaded.warnings()[0].code, ErrorCode::KeyringFormat);
+    }
+
+    #[test]
+    fn debug_formatting_redacts_passwords() {
+        let creds = Credentials::new("alice", "TOP_SECRET_123");
+        let debug_creds = format!("{creds:?}");
+        assert!(debug_creds.contains("alice"), "{debug_creds}");
+        assert!(debug_creds.contains("[REDACTED]"), "{debug_creds}");
+        assert!(!debug_creds.contains("TOP_SECRET_123"), "{debug_creds}");
+
+        let loaded = LoadedCredentials {
+            username: "bob".into(),
+            password: Zeroizing::new("ANOTHER_SECRET".into()),
+            source: CredentialSource::Keyring,
+            warnings: Vec::new(),
+        };
+        let debug_loaded = format!("{loaded:?}");
+        assert!(debug_loaded.contains("bob"), "{debug_loaded}");
+        assert!(debug_loaded.contains("[REDACTED]"), "{debug_loaded}");
+        assert!(!debug_loaded.contains("ANOTHER_SECRET"), "{debug_loaded}");
+    }
+
+    #[test]
+    fn load_credentials_with_events_emits_warning_to_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = legacy_file(dir.path(), "legacy-user", "legacy-pass");
+        let (sink, mut rx) = crate::events::ChannelEventSink::channel(8);
+        let loaded =
+            load_credentials_with_events(None, &legacy, &MemoryStore::unavailable(), Some(&sink))
+                .unwrap();
+        assert_eq!(loaded.source, CredentialSource::LegacyFile(legacy));
+        let event = rx.try_recv().expect("expected warning event");
+        match event {
+            RunEvent::Warning { code, message, .. } => {
+                assert_eq!(code, ErrorCode::KeyringUnavailable);
+                assert!(message.contains("запасной файл"), "{message}");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 
     #[test]

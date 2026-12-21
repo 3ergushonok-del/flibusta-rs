@@ -81,6 +81,7 @@ pub fn load_file_config(path: &Path) -> Result<Option<FileConfig>, ConfigError> 
 /// Разбирает TOML вручную через `toml::Table`, чтобы сообщения об ошибках
 /// не печатали исходные строки (там может быть прокси с паролем).
 pub fn parse_file_config(path: &Path, text: &str) -> Result<FileConfig, ConfigError> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let path_text = path.display().to_string();
     let table: toml::Table = toml::from_str(text).map_err(|error| {
         let (line, column) = line_column(text, error.span());
@@ -328,5 +329,17 @@ mod tests {
         assert!(keys.contains(&"base_url"));
         let config = parse_file_config(Path::new("README.md"), example).unwrap();
         assert!(config.base_url.is_some());
+    }
+
+    #[test]
+    fn parse_file_config_strips_utf8_bom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_raw(
+            dir.path(),
+            "\u{feff}base_url = \"https://flibusta.is\"\nlibrary = \"/tmp/Books\"\n",
+        );
+        let config = load_file_config(&path).unwrap().unwrap();
+        assert_eq!(config.base_url.as_deref(), Some("https://flibusta.is"));
+        assert_eq!(config.library.as_deref(), Some("/tmp/Books"));
     }
 }

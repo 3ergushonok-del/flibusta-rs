@@ -99,6 +99,8 @@ jobs:
           fi
           cargo build --release --locked --target "${{ matrix.target }}"
       - name: Smoke test --version
+        # macos-latest работает на arm64; запуск x86_64-apple-darwin требует Rosetta 2.
+        if: matrix.target != 'x86_64-apple-darwin' || runner.arch == 'X64'
         shell: bash
         run: |
           set -euo pipefail
@@ -193,12 +195,6 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${TAG#v}"
-          gh release create "$TAG" dist/* \
-            --repo "$GITHUB_REPOSITORY" \
-            --draft \
-            --title "flibusta-rs v${VERSION}" \
-            --generate-notes
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > generated-notes.md
           cat > install-notes.md <<EOF
           ## Как установить
 
@@ -207,8 +203,31 @@ jobs:
           ---
 
           EOF
-          cat install-notes.md generated-notes.md > release-notes.md
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            IS_DRAFT="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)"
+            if [[ "$IS_DRAFT" != "true" ]]; then
+              echo "::error::релиз $TAG уже опубликован; перезапись запрещена"
+              exit 1
+            fi
+            echo "Черновик релиза $TAG уже существует — обновляем ассеты"
+            gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > existing-notes.md
+            if ! grep -q '^## Как установить' existing-notes.md; then
+              cat install-notes.md existing-notes.md > release-notes.md
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "flibusta-rs v${VERSION}" --notes-file release-notes.md
+            else
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --title "flibusta-rs v${VERSION}"
+            fi
+          else
+            gh release create "$TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft \
+              --title "flibusta-rs v${VERSION}" \
+              --generate-notes
+            gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > generated-notes.md
+            cat install-notes.md generated-notes.md > release-notes.md
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file release-notes.md
+          fi
 
   publish:
     name: Publish crates.io and release

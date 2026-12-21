@@ -3,12 +3,14 @@
 //! [`HttpTransport`] поверх reqwest-клиента; тесты используют локальный
 //! HTTP или [`MockTransport`] в памяти.
 
-use std::{collections::HashMap, path::Path, pin::Pin};
+use std::{collections::HashMap, error::Error as StdError, io, path::Path, pin::Pin};
 
 use async_trait::async_trait;
 use futures_util::{stream, Stream, StreamExt};
 use reqwest::Client;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+
+use crate::errors::{classify_io_error, ErrorCode, ErrorDetail, NetErrorKind, StorageErrorKind};
 
 /// Разбор `Content-Range: bytes <start>-<end>/<total|*>`.
 pub(crate) fn parse_content_range(value: &str) -> Option<(u64, u64, Option<u64>)> {
@@ -103,10 +105,102 @@ impl ResponseMeta {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TransportError {
-    #[error("сетевая ошибка транспорта: {0}")]
-    Network(String),
+    #[error("сетевая ошибка транспорта ({kind:?}): {message}")]
+    Network {
+        kind: NetErrorKind,
+        status: Option<u16>,
+        message: String,
+    },
+    #[error("ошибка файлового ввода-вывода ({kind:?}): {message}")]
+    Io {
+        kind: StorageErrorKind,
+        raw_os_error: Option<i32>,
+        message: String,
+    },
+    #[error("запрещённый редирект: {0}")]
+    BlockedRedirect(String),
     #[error("тело ответа превышает ограничение")]
     TooLarge,
+}
+
+impl TransportError {
+    pub fn network(kind: NetErrorKind, message: impl Into<String>) -> Self {
+        Self::Network {
+            kind,
+            status: None,
+            message: message.into(),
+        }
+    }
+
+    pub fn network_with_status(
+        kind: NetErrorKind,
+        status: Option<u16>,
+        message: impl Into<String>,
+    ) -> Self {
+        Self::Network {
+            kind,
+            status,
+            message: message.into(),
+        }
+    }
+
+    pub fn from_io(error: io::Error) -> Self {
+        Self::Io {
+            kind: classify_io_error(&error),
+            raw_os_error: error.raw_os_error(),
+            message: error.to_string(),
+        }
+    }
+
+    pub fn net_kind(&self) -> Option<NetErrorKind> {
+        match self {
+            Self::Network { kind, .. } => Some(*kind),
+            Self::BlockedRedirect(_) => Some(NetErrorKind::Redirect),
+            Self::Io { .. } | Self::TooLarge => None,
+        }
+    }
+
+    pub fn is_blocked_redirect(&self) -> bool {
+        matches!(
+            self,
+            Self::BlockedRedirect(_)
+                | Self::Network {
+                    kind: NetErrorKind::Redirect,
+                    ..
+                }
+        )
+    }
+
+    pub fn error_code(&self) -> ErrorCode {
+        match self {
+            Self::Network { kind, .. } => kind.to_error_code(),
+            Self::Io { kind, .. } => kind.to_error_code(),
+            Self::BlockedRedirect(_) => ErrorCode::BlockedRedirect,
+            Self::TooLarge => ErrorCode::TooLarge,
+        }
+    }
+
+    pub fn error_detail(&self) -> ErrorDetail {
+        let mut detail = ErrorDetail::from_code(self.error_code(), self.to_string());
+        match self {
+            Self::Network { kind, status, .. } => {
+                detail = detail.with_source_kind(kind.as_str());
+                if let Some(code) = status {
+                    detail = detail.with_http_status(*code);
+                }
+            }
+            Self::Io { kind, .. } => {
+                detail = detail.with_source_kind(kind.as_str());
+            }
+            Self::BlockedRedirect(_) => {
+                detail = detail.with_source_kind("redirect");
+            }
+            Self::TooLarge => {
+                detail = detail.with_source_kind("size_limit");
+            }
+        }
+        detail
+    }
 }
 
 /// Текстовый ответ целиком (HTML-страницы ограничены вызывающим).
@@ -243,13 +337,15 @@ pub trait Transport: Send + Sync {
                 let Some((start, end, total)) =
                     meta.header("content-range").and_then(parse_content_range)
                 else {
-                    return Err(TransportError::Network(
-                        "сервер вернул некорректный Content-Range".into(),
+                    return Err(TransportError::network(
+                        NetErrorKind::Other,
+                        "сервер вернул некорректный Content-Range",
                     ));
                 };
                 if start != from {
-                    return Err(TransportError::Network(
-                        "Content-Range не соответствует запрошенному смещению".into(),
+                    return Err(TransportError::network(
+                        NetErrorKind::Other,
+                        "Content-Range не соответствует запрошенному смещению",
                     ));
                 }
                 if total.is_some_and(|size| size > max_bytes) {
@@ -263,12 +359,13 @@ pub trait Transport: Send + Sync {
             let existing_len = match tokio::fs::metadata(dest).await {
                 Ok(m) => m.len(),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-                Err(e) => return Err(TransportError::Network(e.to_string())),
+                Err(e) => return Err(TransportError::from_io(e)),
             };
             let from = requested_from.unwrap_or(0);
             if existing_len != from {
-                return Err(TransportError::Network(
-                    "длина файла не совпадает с запрошенным Range".into(),
+                return Err(TransportError::network(
+                    NetErrorKind::Other,
+                    "длина файла не совпадает с запрошенным Range",
                 ));
             }
             if let Some(cl) = meta.content_length {
@@ -280,13 +377,18 @@ pub trait Transport: Send + Sync {
                 }
             }
             let append_result: Result<u64, TransportError> = async {
-                let mut file = tokio::fs::OpenOptions::new()
+                let mut raw_file = tokio::fs::OpenOptions::new()
                     .create(true)
                     .write(true)
-                    .append(true)
+                    .truncate(false)
                     .open(dest)
                     .await
-                    .map_err(|e| TransportError::Network(e.to_string()))?;
+                    .map_err(TransportError::from_io)?;
+                raw_file
+                    .seek(io::SeekFrom::Start(existing_len))
+                    .await
+                    .map_err(TransportError::from_io)?;
+                let mut file = raw_file;
                 let mut received: u64 = 0;
                 while let Some(chunk) = response.stream.next().await {
                     let chunk = chunk?;
@@ -299,12 +401,10 @@ pub trait Transport: Send + Sync {
                     }
                     file.write_all(&chunk)
                         .await
-                        .map_err(|e| TransportError::Network(e.to_string()))?;
+                        .map_err(TransportError::from_io)?;
                     received += chunk.len() as u64;
                 }
-                file.flush()
-                    .await
-                    .map_err(|e| TransportError::Network(e.to_string()))?;
+                file.flush().await.map_err(TransportError::from_io)?;
                 Ok(received)
             }
             .await;
@@ -318,17 +418,19 @@ pub trait Transport: Send + Sync {
             if let Some(expected) = expected_range_len {
                 if received != expected {
                     truncate_to_len(dest, existing_len).await;
-                    return Err(TransportError::Network(format!(
-                        "получено {received} байт вместо {expected} по Content-Range"
-                    )));
+                    return Err(TransportError::network(
+                        NetErrorKind::Truncated,
+                        format!("получено {received} байт вместо {expected} по Content-Range"),
+                    ));
                 }
             }
             if let Some(cl) = meta.content_length {
                 if received != cl {
                     truncate_to_len(dest, existing_len).await;
-                    return Err(TransportError::Network(format!(
-                        "поток оборвался: получено {received} из {cl} байт"
-                    )));
+                    return Err(TransportError::network(
+                        NetErrorKind::Truncated,
+                        format!("поток оборвался: получено {received} из {cl} байт"),
+                    ));
                 }
             }
         } else {
@@ -339,7 +441,7 @@ pub trait Transport: Send + Sync {
                 .truncate(true)
                 .open(&staging)
                 .await
-                .map_err(|e| TransportError::Network(e.to_string()))?;
+                .map_err(TransportError::from_io)?;
             let mut total: u64 = 0;
             let fresh_result: Result<u64, TransportError> = async {
                 while let Some(chunk) = response.stream.next().await {
@@ -350,11 +452,9 @@ pub trait Transport: Send + Sync {
                     };
                     file.write_all(&chunk)
                         .await
-                        .map_err(|e| TransportError::Network(e.to_string()))?;
+                        .map_err(TransportError::from_io)?;
                 }
-                file.flush()
-                    .await
-                    .map_err(|e| TransportError::Network(e.to_string()))?;
+                file.flush().await.map_err(TransportError::from_io)?;
                 Ok(total)
             }
             .await;
@@ -370,14 +470,17 @@ pub trait Transport: Send + Sync {
             if let Some(expected) = meta.content_length {
                 if total != expected {
                     let _ = tokio::fs::remove_file(&staging).await;
-                    return Err(TransportError::Network(format!(
-                        "поток оборвался или не совпал размер: получено {total} из {expected} байт"
-                    )));
+                    return Err(TransportError::network(
+                        NetErrorKind::Truncated,
+                        format!(
+                            "поток оборвался или не совпал размер: получено {total} из {expected} байт"
+                        ),
+                    ));
                 }
             }
             if let Err(e) = tokio::fs::rename(&staging, dest).await {
                 let _ = tokio::fs::remove_file(&staging).await;
-                return Err(TransportError::Network(e.to_string()));
+                return Err(TransportError::from_io(e));
             }
         }
         Ok(meta)
@@ -426,7 +529,134 @@ fn meta_of(response: &reqwest::Response) -> ResponseMeta {
 }
 
 fn request_error(error: reqwest::Error) -> TransportError {
-    TransportError::Network(error.without_url().to_string())
+    let error = error.without_url();
+    let status = error.status().map(|s| s.as_u16());
+    let message = error.to_string();
+    let lower = collect_error_chain_lowercase(&error);
+
+    if is_blocked_redirect_chain(&error, &lower) {
+        return TransportError::BlockedRedirect(message);
+    }
+    if error.is_redirect() {
+        return TransportError::network_with_status(NetErrorKind::Redirect, status, message);
+    }
+    if error.is_timeout() {
+        let kind = if error.is_connect() || lower.contains("connect") {
+            NetErrorKind::ConnectTimeout
+        } else {
+            NetErrorKind::ReadTimeout
+        };
+        return TransportError::network_with_status(kind, status, message);
+    }
+    if has_reset_io_error(&error)
+        || lower.contains("incomplete message")
+        || lower.contains("unexpected eof")
+        || lower.contains("early eof")
+    {
+        let kind = if error.is_body()
+            || error.is_decode()
+            || lower.contains("incomplete message")
+            || lower.contains("eof")
+        {
+            NetErrorKind::Truncated
+        } else {
+            NetErrorKind::Reset
+        };
+        return TransportError::network_with_status(kind, status, message);
+    }
+    if error.is_body() {
+        return TransportError::network_with_status(NetErrorKind::Body, status, message);
+    }
+    if error.is_decode() {
+        return TransportError::network_with_status(NetErrorKind::Decode, status, message);
+    }
+    if status == Some(407)
+        || lower.contains("proxy")
+        || lower.contains("socks")
+        || lower.contains("tunnel")
+    {
+        return TransportError::network_with_status(NetErrorKind::Proxy, status, message);
+    }
+    if lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("rustls")
+        || lower.contains("webpki")
+        || lower.contains("handshake")
+        || lower.contains("unknown issuer")
+    {
+        return TransportError::network_with_status(NetErrorKind::Tls, status, message);
+    }
+    if lower.contains("dns error")
+        || lower.contains("failed to lookup address")
+        || lower.contains("no such host")
+        || lower.contains("name or service not known")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("nodename nor servname")
+        || lower.contains("getaddrinfo")
+    {
+        return TransportError::network_with_status(NetErrorKind::Dns, status, message);
+    }
+    if has_reset_io_error(&error) || error.is_connect() {
+        return TransportError::network_with_status(NetErrorKind::Reset, status, message);
+    }
+    TransportError::network_with_status(NetErrorKind::Other, status, message)
+}
+
+fn collect_error_chain_lowercase(error: &(dyn StdError + 'static)) -> String {
+    let mut out = error.to_string().to_ascii_lowercase();
+    let mut current = error.source();
+    while let Some(source) = current {
+        out.push(' ');
+        out.push_str(&source.to_string().to_ascii_lowercase());
+        current = source.source();
+    }
+    out
+}
+
+fn is_blocked_redirect_chain(error: &(dyn StdError + 'static), lower: &str) -> bool {
+    if lower.contains("blocked redirect")
+        || lower.contains("blocked dns resolution to private or disallowed")
+        || lower.contains("private or disallowed")
+        || lower.contains("downgrade from https to http")
+    {
+        return true;
+    }
+    let mut current = error.source();
+    while let Some(source) = current {
+        if let Some(io_err) = source.downcast_ref::<io::Error>() {
+            if io_err.kind() == io::ErrorKind::PermissionDenied
+                && io_err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("disallowed")
+            {
+                return true;
+            }
+        }
+        current = source.source();
+    }
+    false
+}
+
+fn has_reset_io_error(error: &(dyn StdError + 'static)) -> bool {
+    let mut current = error.source();
+    while let Some(source) = current {
+        if let Some(io_err) = source.downcast_ref::<io::Error>() {
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionRefused
+            ) {
+                return true;
+            }
+        }
+        current = source.source();
+    }
+    false
 }
 
 async fn read_capped(
@@ -546,7 +776,10 @@ impl Transport for MockTransport {
                     body: body.clone(),
                 })
             }
-            None => Err(TransportError::Network(format!("mock: нет текста {url}"))),
+            None => Err(TransportError::network(
+                NetErrorKind::Other,
+                format!("mock: нет текста {url}"),
+            )),
         }
     }
 
@@ -565,7 +798,10 @@ impl Transport for MockTransport {
         headers: &[(String, String)],
     ) -> Result<StreamResponse, TransportError> {
         let Some(bytes) = self.files.get(url) else {
-            return Err(TransportError::Network(format!("mock: нет файла {url}")));
+            return Err(TransportError::network(
+                NetErrorKind::Other,
+                format!("mock: нет файла {url}"),
+            ));
         };
         let range = headers
             .iter()
@@ -803,7 +1039,7 @@ mod tests {
             .download_to_file("http://m/book", &dest, Some(4))
             .await
             .unwrap_err();
-        assert!(matches!(err, TransportError::Network(_)));
+        assert!(matches!(err, TransportError::Network { .. }));
         assert_eq!(tokio::fs::read(&dest).await.unwrap(), b"0123");
     }
 
@@ -819,7 +1055,13 @@ mod tests {
             .download_to_file("http://m/book", &dest, None)
             .await
             .unwrap_err();
-        assert!(matches!(err, TransportError::Network(_)));
+        assert!(matches!(
+            err,
+            TransportError::Network {
+                kind: NetErrorKind::Truncated,
+                ..
+            }
+        ));
         assert_eq!(tokio::fs::read(&dest).await.unwrap(), b"keep");
         assert!(!staging_path_for_dest(&dest).exists());
 
@@ -836,7 +1078,13 @@ mod tests {
             .download_to_file("http://m/book", &dest, Some(4))
             .await
             .unwrap_err();
-        assert!(matches!(err, TransportError::Network(_)));
+        assert!(matches!(
+            err,
+            TransportError::Network {
+                kind: NetErrorKind::Truncated,
+                ..
+            }
+        ));
         assert_eq!(
             tokio::fs::read(&dest).await.unwrap(),
             b"keep",
@@ -860,5 +1108,29 @@ mod tests {
             .unwrap()
             .as_encoded_bytes()
             .ends_with(b".staging"));
+    }
+
+    #[test]
+    fn transport_error_exposes_typed_codes_and_details() {
+        let dns = TransportError::network(NetErrorKind::Dns, "failed to lookup address");
+        assert_eq!(dns.error_code(), ErrorCode::DnsResolution);
+        assert_eq!(dns.error_detail().source_kind.as_deref(), Some("dns"));
+
+        let tls = TransportError::network(NetErrorKind::Tls, "invalid peer certificate");
+        assert_eq!(tls.error_code(), ErrorCode::TlsError);
+
+        let blocked = TransportError::BlockedRedirect("private ip".into());
+        assert!(blocked.is_blocked_redirect());
+        assert_eq!(blocked.error_code(), ErrorCode::BlockedRedirect);
+
+        let io_err = TransportError::from_io(io::Error::new(io::ErrorKind::PermissionDenied, "no"));
+        assert_eq!(io_err.error_code(), ErrorCode::PermissionDenied);
+        assert!(matches!(
+            io_err,
+            TransportError::Io {
+                kind: StorageErrorKind::PermissionDenied,
+                ..
+            }
+        ));
     }
 }

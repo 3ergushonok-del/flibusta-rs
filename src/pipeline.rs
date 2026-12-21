@@ -13,13 +13,19 @@ use std::{
 
 use fs2::FileExt;
 use futures_util::{stream, StreamExt};
-use tokio::time::{self, Instant};
+use tokio::{
+    sync::watch,
+    time::{self, Instant},
+};
+use zeroize::Zeroizing;
 
 use crate::{
     check,
     cli::{Cli, ReportFormat},
     config::{self, Config, ConfigError},
-    credentials::{self, CredentialStore, KeyringStore},
+    credentials::{self, CredentialStore, Credentials, KeyringStore},
+    errors::{self, ErrorCode, ErrorDetail},
+    events::{BookPhase, CancelSignal, EventSink, QueryState, RunContext, RunEvent, RunPhase},
     fetch::{self, Fetcher},
     manifest,
     report::{self, BookReport, ErrorKind, PlanBook, QueryFailure, Summary},
@@ -40,6 +46,83 @@ enum Intent {
     Title,
 }
 
+/// Внутренняя структурированная ошибка пайплайна (сохраняет `ErrorKind`
+/// для обратной совместимости и `ErrorDetail` для `--report-verbose`).
+#[derive(Debug, Clone)]
+struct PipeError {
+    message: String,
+    kind: ErrorKind,
+    detail: Box<ErrorDetail>,
+}
+
+impl PipeError {
+    fn new(code: ErrorCode, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let detail = ErrorDetail::from_code(code, message.clone());
+        Self {
+            message,
+            kind: detail.kind,
+            detail: Box::new(detail),
+        }
+    }
+
+    fn with_kind(code: ErrorCode, kind: ErrorKind, message: impl Into<String>) -> Self {
+        let message = message.into();
+        let mut detail = ErrorDetail::from_code(code, message.clone());
+        detail.kind = kind;
+        Self {
+            message,
+            kind,
+            detail: Box::new(detail),
+        }
+    }
+
+    fn from_detail(message: impl Into<String>, detail: ErrorDetail) -> Self {
+        Self {
+            message: message.into(),
+            kind: detail.kind,
+            detail: Box::new(detail),
+        }
+    }
+
+    fn from_io(code: ErrorCode, message: impl Into<String>) -> Self {
+        Self::new(code, message)
+    }
+}
+
+fn validate_error_code(error: &validate::ValidateError) -> ErrorCode {
+    match error {
+        validate::ValidateError::NotABook => ErrorCode::InvalidBook,
+        validate::ValidateError::NoFb2InArchive => ErrorCode::NoFb2InArchive,
+        validate::ValidateError::BadArchive(_) => ErrorCode::BadArchive,
+        validate::ValidateError::TooLarge => ErrorCode::TooLarge,
+        validate::ValidateError::BadFb2(_) => ErrorCode::BadFb2,
+        validate::ValidateError::Io(e) => errors::classify_io_error(e).to_error_code(),
+    }
+}
+
+fn attach_book_detail(
+    report: BookReport,
+    detail: Option<ErrorDetail>,
+    verbose: bool,
+) -> BookReport {
+    if verbose {
+        if let Some(detail) = detail {
+            return report.with_detail(detail);
+        }
+    }
+    report
+}
+
+fn make_query_failure(raw: String, err: PipeError, verbose: bool) -> QueryFailure {
+    let failure = QueryFailure::new(raw, err.message, err.kind);
+    if verbose {
+        failure.with_detail(*err.detail)
+    } else {
+        failure
+    }
+}
+
 /// Ранний фатал (до плана): сообщение в stderr, а при `--report json` —
 /// единый JSON {mode:fatal,error_kind,error} в stdout; всегда код 2.
 pub(crate) fn fatal(
@@ -51,18 +134,116 @@ pub(crate) fn fatal(
     eprintln!("{message}");
     emit_hint(kind);
     if format == ReportFormat::Json {
-        serde_json::to_writer_pretty(
-            &mut *output,
-            &report::FatalReport {
-                mode: "fatal",
-                error_kind: kind,
-                error: message,
-            },
-        )?;
+        serde_json::to_writer_pretty(&mut *output, &report::FatalReport::new(kind, message))?;
         writeln!(output)?;
         output.flush()?;
     }
     Ok(EXIT_CONFIG)
+}
+
+fn clone_query_failures(items: &[QueryFailure]) -> Vec<QueryFailure> {
+    items
+        .iter()
+        .map(|q| QueryFailure {
+            query: q.query.clone(),
+            error: q.error.clone(),
+            error_kind: q.error_kind,
+            detail: q.detail.clone(),
+        })
+        .collect()
+}
+
+enum ReportTarget<'a, W: Write> {
+    Writer(&'a mut W),
+    File(io::BufWriter<std::fs::File>),
+}
+
+impl<W: Write> Write for ReportTarget<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Writer(w) => w.write(buf),
+            Self::File(f) => f.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Writer(w) => w.flush(),
+            Self::File(f) => f.flush(),
+        }
+    }
+}
+
+fn open_report_target<'a, W: Write>(
+    report_file: Option<&Path>,
+    output: &'a mut W,
+) -> io::Result<ReportTarget<'a, W>> {
+    match report_file {
+        Some(path) => {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)?;
+            }
+            let file = std::fs::File::create(path)?;
+            Ok(ReportTarget::File(io::BufWriter::new(file)))
+        }
+        None => Ok(ReportTarget::Writer(output)),
+    }
+}
+
+fn fatal_with_detail(
+    output: &mut impl Write,
+    format: ReportFormat,
+    verbose: bool,
+    events: &dyn EventSink,
+    err: PipeError,
+) -> io::Result<ExitCode> {
+    events.emit(RunEvent::Fatal {
+        error: (*err.detail).clone(),
+    });
+    if format == ReportFormat::Json {
+        let mut report = report::FatalReport::new(err.kind, err.message);
+        if verbose {
+            report = report.with_detail(*err.detail);
+        }
+        serde_json::to_writer_pretty(&mut *output, &report)?;
+        writeln!(output)?;
+        output.flush()?;
+    }
+    Ok(EXIT_CONFIG)
+}
+
+fn fatal_validation(
+    output: &mut impl Write,
+    format: ReportFormat,
+    verbose: bool,
+    events: &dyn EventSink,
+    message: String,
+) -> io::Result<ExitCode> {
+    fatal_with_detail(
+        output,
+        format,
+        verbose,
+        events,
+        PipeError::new(ErrorCode::ConfigInvalid, message),
+    )
+}
+
+fn fatal_storage(
+    output: &mut impl Write,
+    format: ReportFormat,
+    verbose: bool,
+    events: &dyn EventSink,
+    io_err: &io::Error,
+    message: String,
+) -> io::Result<ExitCode> {
+    let code = errors::classify_io_error(io_err).to_error_code();
+    fatal_with_detail(
+        output,
+        format,
+        verbose,
+        events,
+        PipeError::from_io(code, message),
+    )
 }
 
 fn plan_book_from_candidate(candidate: &Candidate) -> PlanBook {
@@ -74,9 +255,42 @@ fn plan_book_from_candidate(candidate: &Candidate) -> PlanBook {
     }
 }
 
+/// Защищённая обёртка учётных данных: пароль затирается при drop и скрывается в Debug.
+#[derive(Clone)]
+struct CachedCreds {
+    username: String,
+    password: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for CachedCreds {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CachedCreds")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+impl CachedCreds {
+    fn from_pair((username, password): (String, String)) -> Self {
+        Self {
+            username,
+            password: Zeroizing::new(password),
+        }
+    }
+
+    fn as_pair(&self) -> (String, String) {
+        (self.username.clone(), (*self.password).clone())
+    }
+
+    fn to_credentials(&self) -> Credentials {
+        Credentials::new(self.username.clone(), (*self.password).clone())
+    }
+}
+
 /// Кэшированный однократный результат `config::load_creds`.
 enum CredCache {
-    Loaded((String, String)),
+    Loaded(CachedCreds),
     Failed { message: String, missing: bool },
 }
 
@@ -88,7 +302,7 @@ fn load_creds_once<'a>(
     cache.get_or_insert_with(|| {
         let explicit = cfg.cred_explicit.then_some(cfg.cred.as_path());
         match credentials::load_credentials(explicit, &cfg.cred, keyring) {
-            Ok(loaded) => CredCache::Loaded(loaded.into_pair()),
+            Ok(loaded) => CredCache::Loaded(CachedCreds::from_pair(loaded.into_pair())),
             Err(error) => CredCache::Failed {
                 message: format!("ошибка конфигурации: {error}"),
                 missing: error.is_missing(),
@@ -123,29 +337,54 @@ pub(crate) fn emit_hint(kind: ErrorKind) {
     }
 }
 
-fn emit_hint_once(kind: ErrorKind, seen: &mut Vec<ErrorKind>) {
-    if let Some(hint) = error_hint(kind) {
-        if !seen.contains(&kind) {
-            seen.push(kind);
-            eprintln!("подсказка: {hint}");
-        }
-    }
-}
-
 fn build_session(
     cfg: &Config,
     deferred_base_error: Option<&ConfigError>,
     timeouts: Timeouts,
     transport: Option<&Arc<dyn Transport>>,
-) -> Result<Session, (String, ErrorKind)> {
+) -> Result<Session, PipeError> {
     if let Some(err) = deferred_base_error {
-        return Err((format!("ошибка конфигурации: {err}"), ErrorKind::Validation));
+        return Err(PipeError::new(
+            ErrorCode::ConfigInvalid,
+            format!("ошибка конфигурации: {err}"),
+        ));
     }
     let result = match transport {
         Some(custom) => Session::with_transport(&cfg.base_url, timeouts, Arc::clone(custom)),
         None => Session::new_with_proxy(&cfg.base_url, timeouts, cfg.proxy.as_deref()),
     };
-    result.map_err(|error| (format!("ошибка конфигурации: {error}"), error.kind()))
+    result.map_err(|error| {
+        PipeError::from_detail(
+            format!("ошибка конфигурации: {error}"),
+            error.error_detail(),
+        )
+    })
+}
+
+async fn wait_cancelled(cancel: &mut watch::Receiver<bool>) {
+    if *cancel.borrow() {
+        return;
+    }
+    while cancel.changed().await.is_ok() {
+        if *cancel.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+/// Основная точка входа пайплайна с явным [`RunContext`] (события, взаимодействие, отмена).
+#[allow(dead_code)]
+pub async fn run_with_transport_context(
+    cli: &Cli,
+    base: Option<&str>,
+    transport: Option<Arc<dyn Transport>>,
+    output: &mut impl Write,
+    ctx: &RunContext,
+) -> io::Result<ExitCode> {
+    let base_is_explicit = base.is_some();
+    let base = base.unwrap_or(crate::session::BASE);
+    run_with_transport_context_inner(cli, base, transport, output, base_is_explicit, ctx).await
 }
 
 pub(crate) async fn run_with_transport(
@@ -155,6 +394,48 @@ pub(crate) async fn run_with_transport(
     output: &mut impl Write,
     base_is_explicit: bool,
 ) -> io::Result<ExitCode> {
+    let (cancel_ctrl, cancel_signal) = CancelSignal::channel();
+    let signal_task = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            cancel_ctrl.cancel();
+        }
+    });
+    let ctx = RunContext::cli().with_cancel(cancel_signal);
+    let result =
+        run_with_transport_context_inner(&cli, base, transport, output, base_is_explicit, &ctx)
+            .await;
+    signal_task.abort();
+    result
+}
+
+#[allow(dead_code)]
+pub(crate) async fn run_with_transport_cancel(
+    cli: Cli,
+    base: &str,
+    transport: Option<Arc<dyn Transport>>,
+    output: &mut impl Write,
+    base_is_explicit: bool,
+    cancel_rx: watch::Receiver<bool>,
+) -> io::Result<ExitCode> {
+    let ctx = RunContext::cli().with_cancel(CancelSignal::from(cancel_rx));
+    run_with_transport_context_inner(&cli, base, transport, output, base_is_explicit, &ctx).await
+}
+
+async fn run_with_transport_context_inner(
+    cli: &Cli,
+    base: &str,
+    transport: Option<Arc<dyn Transport>>,
+    output: &mut impl Write,
+    base_is_explicit: bool,
+    ctx: &RunContext,
+) -> io::Result<ExitCode> {
+    let events = ctx.events.as_ref();
+    let mut cancel_rx = ctx
+        .cancel
+        .as_watch()
+        .unwrap_or_else(|| watch::channel(false).1);
+    let verbose = cli.report_verbose;
+    events.emit(RunEvent::PhaseChanged(RunPhase::Config));
     let intent = if cli.author {
         Intent::Author
     } else if cli.cycle {
@@ -165,10 +446,11 @@ pub(crate) async fn run_with_transport(
         Intent::Auto
     };
     if !(1..=64).contains(&cli.jobs) {
-        return fatal(
+        return fatal_validation(
             output,
             cli.report,
-            ErrorKind::Validation,
+            verbose,
+            events,
             format!(
                 "ошибка: --jobs должен быть от 1 до 64, получено {}",
                 cli.jobs
@@ -176,10 +458,11 @@ pub(crate) async fn run_with_transport(
         );
     }
     if !(1..=10_000).contains(&cli.max_books) {
-        return fatal(
+        return fatal_validation(
             output,
             cli.report,
-            ErrorKind::Validation,
+            verbose,
+            events,
             format!(
                 "ошибка: --max-books должен быть от 1 до 10000, получено {}",
                 cli.max_books
@@ -187,10 +470,11 @@ pub(crate) async fn run_with_transport(
         );
     }
     if cli.books.is_empty() && cli.from_report.is_none() && !cli.check {
-        return fatal(
+        return fatal_validation(
             output,
             cli.report,
-            ErrorKind::Validation,
+            verbose,
+            events,
             "ошибка: нужен QUERY, --from-report или --check".to_string(),
         );
     }
@@ -206,10 +490,11 @@ pub(crate) async fn run_with_transport(
                 manifest_queries = parsed.query_errors;
             }
             Err(error) => {
-                return fatal(
+                return fatal_validation(
                     output,
                     cli.report,
-                    ErrorKind::Validation,
+                    verbose,
+                    events,
                     format!(
                         "ошибка: не удалось прочитать отчёт {}: {error}",
                         report_path.display()
@@ -219,20 +504,39 @@ pub(crate) async fn run_with_transport(
         }
     }
 
+    // Открываем `--report-file` ПОСЛЕ чтения `--from-report`, чтобы не усечь вход.
+    let mut report_out = match open_report_target(cli.report_file.as_deref(), output) {
+        Ok(target) => target,
+        Err(error) => {
+            return fatal_storage(
+                output,
+                cli.report,
+                verbose,
+                events,
+                &error,
+                format!("не удалось создать файл отчёта: {error}"),
+            );
+        }
+    };
+
     // Аудит --check полностью оффлайновый: не валидируем URL и прокси.
     if cli.check {
         let library = match config::library_dir_configured(cli.library.as_deref()) {
             Ok(library) => library,
             Err(error) => {
-                return fatal(
-                    output,
+                return fatal_validation(
+                    &mut report_out,
                     cli.report,
-                    ErrorKind::Validation,
+                    verbose,
+                    events,
                     format!("ошибка конфигурации: {error}"),
                 );
             }
         };
-        return check::run_check(&library, &cli, &manifest_ids, output);
+        let code = check::run_check(&library, cli, &manifest_ids, &mut report_out)?;
+        report_out.flush()?;
+        events.emit(RunEvent::PhaseChanged(RunPhase::Done));
+        return Ok(code);
     }
 
     // Зеркало/прокси: CLI > env > дефолт; невалидный URL из CLI/env —
@@ -245,10 +549,11 @@ pub(crate) async fn run_with_transport(
     ) {
         Ok(cfg) => cfg,
         Err(error) => {
-            return fatal(
-                output,
+            return fatal_validation(
+                &mut report_out,
                 cli.report,
-                ErrorKind::Validation,
+                verbose,
+                events,
                 format!("ошибка конфигурации: {error}"),
             );
         }
@@ -276,14 +581,18 @@ pub(crate) async fn run_with_transport(
 
     // Подпапка проверяется до плана и dry-run: иначе `--dry-run` принимает
     // `--dest ..`, а реальный запуск падает уже после разрешения запросов.
-    if let Err(error) = store::target_dir(&cfg.library, cli.dest.as_deref()) {
-        return fatal(
-            output,
-            cli.report,
-            ErrorKind::Validation,
-            format!("ошибка конфигурации: {error}"),
-        );
-    }
+    let target = match store::target_dir(&cfg.library, cli.dest.as_deref()) {
+        Ok(target) => target,
+        Err(error) => {
+            return fatal_validation(
+                &mut report_out,
+                cli.report,
+                verbose,
+                events,
+                format!("ошибка конфигурации: {error}"),
+            );
+        }
+    };
 
     let mut seen_queries = HashSet::new();
     let raw_queries: Vec<String> = cli
@@ -300,7 +609,6 @@ pub(crate) async fn run_with_transport(
 
     let timeouts = Timeouts::default();
     let keyring = KeyringStore;
-    let mut hinted_kinds: Vec<ErrorKind> = Vec::new();
     let mut session = None;
     let mut planned = Vec::new();
     let mut seen = HashSet::new();
@@ -313,7 +621,18 @@ pub(crate) async fn run_with_transport(
     let mut cached_creds: Option<CredCache> = None;
     let mut resolve_login_tried = false;
 
+    if !raw_queries.is_empty() {
+        events.emit(RunEvent::PhaseChanged(RunPhase::Resolving));
+    }
+
     for (raw, query) in raw_queries.iter().zip(queries) {
+        if *cancel_rx.borrow() {
+            break;
+        }
+        events.emit(RunEvent::QueryProgress {
+            query: raw.clone(),
+            state: QueryState::Resolving,
+        });
         let result = match query {
             QueryKind::Id(id) => Ok(vec![Candidate {
                 id,
@@ -322,7 +641,7 @@ pub(crate) async fn run_with_transport(
                 order: None,
             }]),
             QueryKind::Text(text) if text.is_empty() => {
-                Err(("пустой запрос".into(), ErrorKind::Validation))
+                Err(PipeError::new(ErrorCode::ConfigInvalid, "пустой запрос"))
             }
             QueryKind::Text(text) => {
                 if session.is_none() {
@@ -333,75 +652,133 @@ pub(crate) async fn run_with_transport(
                         transport.as_ref(),
                     ) {
                         Ok(client) => session = Some(client),
-                        Err((msg, kind)) => return fatal(output, cli.report, kind, msg),
+                        Err(err) => {
+                            return fatal_with_detail(
+                                &mut report_out,
+                                cli.report,
+                                verbose,
+                                events,
+                                err,
+                            );
+                        }
                     }
                 }
                 if !resolve_login_tried {
                     resolve_login_tried = true;
                     match load_creds_once(&mut cached_creds, &cfg, &keyring) {
                         CredCache::Loaded(creds) => {
+                            let pair = creds.as_pair();
                             let client = session.as_ref().expect("session just initialized");
-                            if let Err(error) = client.refresh(0, creds).await {
-                                eprintln!(
-                                    "предупреждение: не удалось авторизоваться перед поиском ({error}); поиск продолжится, сессия обновится при необходимости"
-                                );
+                            tokio::select! {
+                                _ = wait_cancelled(&mut cancel_rx) => break,
+                                res = client.refresh(0, &pair) => {
+                                    if let Err(error) = res {
+                                        events.emit(RunEvent::Warning {
+                                            code: error.error_code(),
+                                            message: format!(
+                                                "не удалось авторизоваться перед поиском ({error}); поиск продолжится, сессия обновится при необходимости"
+                                            ),
+                                            hint: None,
+                                        });
+                                    }
+                                }
                             }
                         }
                         CredCache::Failed { message, missing } => {
                             if cli.cred.is_some() {
-                                return fatal(
-                                    output,
+                                let code = if *missing {
+                                    ErrorCode::CredentialsMissing
+                                } else {
+                                    ErrorCode::WrongCredentials
+                                };
+                                return fatal_with_detail(
+                                    &mut report_out,
                                     cli.report,
-                                    ErrorKind::Login,
-                                    message.clone(),
+                                    verbose,
+                                    events,
+                                    PipeError::new(code, message.clone()),
                                 );
                             }
                             if !missing {
-                                eprintln!("предупреждение: {message}");
+                                events.emit(RunEvent::Warning {
+                                    code: ErrorCode::WrongCredentials,
+                                    message: message.clone(),
+                                    hint: None,
+                                });
                             }
                         }
                     }
                 }
-                let resolve_creds = match cached_creds.as_ref() {
-                    Some(CredCache::Loaded(creds)) => Some(creds),
+                let resolve_pair = match cached_creds.as_ref() {
+                    Some(CredCache::Loaded(creds)) => Some(creds.as_pair()),
                     _ => None,
                 };
-                resolve_text(
-                    session.as_ref().expect("session just initialized"),
-                    resolve_creds,
-                    &text,
-                    intent,
-                )
-                .await
+                tokio::select! {
+                    _ = wait_cancelled(&mut cancel_rx) => break,
+                    res = resolve_text(
+                        session.as_ref().expect("session just initialized"),
+                        resolve_pair.as_ref(),
+                        &text,
+                        intent,
+                        events,
+                    ) => res,
+                }
             }
         };
 
         // Превышение --max-books по одному запросу — только его query_error:
         // остальные запросы пакета продолжают разрешаться и качаться.
-        let (error, kind) = match result {
-            Ok(books) if books.is_empty() => ("ничего не найдено".into(), ErrorKind::Status),
-            Ok(books) if books.len() > cli.max_books && !cli.allow_many => (
+        let err = match result {
+            Ok(books) if books.is_empty() => PipeError::with_kind(
+                ErrorCode::QueryNotFound,
+                ErrorKind::Status,
+                "ничего не найдено",
+            ),
+            Ok(books) if books.len() > cli.max_books && !cli.allow_many => PipeError::new(
+                ErrorCode::TooManyBooks,
                 format!(
                     "найдено {} книг при пределе {} — уточните запрос или добавьте --allow-many",
                     books.len(),
                     cli.max_books
                 ),
-                ErrorKind::Validation,
             ),
             Ok(books) => {
+                let count = books.len();
                 planned.extend(books.into_iter().filter(|book| seen.insert(book.id)));
+                events.emit(RunEvent::QueryProgress {
+                    query: raw.clone(),
+                    state: QueryState::Resolved { count },
+                });
                 continue;
             }
             Err(error) => error,
         };
-        eprintln!("не удалось разрешить запрос «{raw}»: {error}");
-        emit_hint_once(kind, &mut hinted_kinds);
-        query_errors.push(QueryFailure::new(raw.clone(), error, kind));
+        events.emit(RunEvent::QueryProgress {
+            query: raw.clone(),
+            state: QueryState::Failed {
+                error: err.message.clone(),
+                code: Some(err.detail.code),
+            },
+        });
+        query_errors.push(make_query_failure(raw.clone(), err, verbose));
     }
 
+    if *cancel_rx.borrow() && planned.is_empty() {
+        return fatal_with_detail(
+            &mut report_out,
+            cli.report,
+            verbose,
+            events,
+            PipeError::new(ErrorCode::Cancelled, "операция отменена пользователем"),
+        );
+    }
+
+    let plan_books: Vec<PlanBook> = planned.iter().map(plan_book_from_candidate).collect();
     if cli.dry_run {
-        print_plan(&planned);
-        let plan_books: Vec<PlanBook> = planned.iter().map(plan_book_from_candidate).collect();
+        events.emit(RunEvent::PlanReady {
+            books: plan_books.clone(),
+            query_errors: clone_query_failures(&query_errors),
+        });
         let plan = report::Plan {
             mode: "plan",
             total: plan_books.len(),
@@ -409,11 +786,11 @@ pub(crate) async fn run_with_transport(
             query_errors: &query_errors,
         };
         if cli.report == ReportFormat::Json {
-            serde_json::to_writer_pretty(&mut *output, &plan)?;
-            writeln!(output)?;
-            output.flush()?;
+            serde_json::to_writer_pretty(&mut report_out, &plan)?;
+            writeln!(report_out)?;
+            report_out.flush()?;
         } else {
-            report::emit_line(output, &plan)?;
+            report::emit_line(&mut report_out, &plan)?;
         }
         let code = if planned.is_empty() {
             if cli.from_report.is_some() && query_errors.is_empty() {
@@ -424,35 +801,40 @@ pub(crate) async fn run_with_transport(
         } else {
             i32::from(!query_errors.is_empty())
         };
+        events.emit(RunEvent::PhaseChanged(RunPhase::Done));
         return Ok(code);
     }
 
+    events.emit(RunEvent::PlanReady {
+        books: plan_books,
+        query_errors: clone_query_failures(&query_errors),
+    });
+
     if planned.is_empty() {
-        let summary = write_summary(output, cli.report, &[], &query_errors, 0)?;
+        let summary = write_summary(&mut report_out, cli.report, &[], &query_errors, 0)?;
+        events.emit(RunEvent::Finished(summary));
+        events.emit(RunEvent::PhaseChanged(RunPhase::Done));
         if cli.from_report.is_some() && query_errors.is_empty() {
             return Ok(summary.exit_code());
         }
         return Ok(EXIT_CONFIG);
     }
 
-    let target = match store::target_dir(&cfg.library, cli.dest.as_deref()) {
-        Ok(target) => target,
-        Err(e) => {
-            return fatal(
-                output,
-                cli.report,
-                ErrorKind::Validation,
-                format!("ошибка конфигурации: {e}"),
-            );
-        }
-    };
-    let mut existing_map = match store::scan(&target) {
+    events.emit(RunEvent::PhaseChanged(RunPhase::CheckingExisting));
+    let scan_target = target.clone();
+    let mut existing_map = match tokio::task::spawn_blocking(move || store::scan(&scan_target))
+        .await
+        .map_err(io::Error::other)
+        .and_then(|r| r)
+    {
         Ok(index) => index,
         Err(e) => {
-            return fatal(
-                output,
+            return fatal_storage(
+                &mut report_out,
                 cli.report,
-                ErrorKind::Storage,
+                verbose,
+                events,
+                &e,
                 format!("не удалось прочитать библиотеку {}: {e}", target.display()),
             );
         }
@@ -460,6 +842,7 @@ pub(crate) async fn run_with_transport(
 
     // Повреждённый, но непустой файл с нужным id не должен маскироваться под
     // status=exists: такие id исключаем из индекса и перекачиваем с --force.
+    // Временная ошибка чтения (ValidateError::Io) НЕ считается повреждением!
     let mut invalid_existing = HashSet::new();
     if !cli.force {
         let checks: Vec<(u64, PathBuf)> = planned
@@ -471,17 +854,44 @@ pub(crate) async fn run_with_transport(
             })
             .collect();
         let mut check_stream = stream::iter(checks.into_iter().map(|(id, path)| async move {
-            let valid =
-                tokio::task::spawn_blocking(move || validate::check_book_file(&path).is_ok())
-                    .await
-                    .unwrap_or(false);
-            (id, valid)
+            let status = tokio::task::spawn_blocking(move || classify_existing_file(&path))
+                .await
+                .unwrap_or(ExistingCheck::Invalid);
+            (id, status)
         }))
         .buffer_unordered(cli.jobs.min(planned.len()).max(1));
-        while let Some((id, valid)) = check_stream.next().await {
-            if !valid {
-                existing_map.remove(&id);
-                invalid_existing.insert(id);
+        while let Some((id, status)) = check_stream.next().await {
+            match status {
+                ExistingCheck::Valid => {
+                    events.emit(RunEvent::ExistingCheck {
+                        id,
+                        valid: true,
+                        reason: None,
+                    });
+                }
+                ExistingCheck::Invalid => {
+                    existing_map.remove(&id);
+                    invalid_existing.insert(id);
+                    events.emit(RunEvent::ExistingCheck {
+                        id,
+                        valid: false,
+                        reason: Some("повреждён или пуст".into()),
+                    });
+                }
+                ExistingCheck::IoError(msg) => {
+                    events.emit(RunEvent::ExistingCheck {
+                        id,
+                        valid: false,
+                        reason: Some(msg.clone()),
+                    });
+                    events.emit(RunEvent::Warning {
+                        code: ErrorCode::StorageIo,
+                        message: format!(
+                            "книга {id} временно недоступна для проверки ({msg}); файл оставлен без перезаписи"
+                        ),
+                        hint: None,
+                    });
+                }
             }
         }
     }
@@ -499,11 +909,14 @@ pub(crate) async fn run_with_transport(
             transport.as_ref(),
         ) {
             Ok(client) => session = Some(client),
-            Err((msg, kind)) => return fatal(output, cli.report, kind, msg),
+            Err(err) => {
+                return fatal_with_detail(&mut report_out, cli.report, verbose, events, err);
+            }
         }
     }
 
     let downloads = if let Some(session) = session.as_ref().filter(|_| needs_download) {
+        events.emit(RunEvent::PhaseChanged(RunPhase::Auth));
         // Сбрасываем кэш сбоя логина, если он возник на фазе поиска.
         session.clear_refresh_error();
         Some(
@@ -513,6 +926,8 @@ pub(crate) async fn run_with_transport(
                 &mut cached_creds,
                 transport.as_ref(),
                 &keyring,
+                ctx,
+                &mut cancel_rx,
             )
             .await,
         )
@@ -520,11 +935,27 @@ pub(crate) async fn run_with_transport(
         None
     };
     let fatal_error = matches!(downloads, Some(Err(_)));
-    if let Some(Err(error)) = &downloads {
-        eprintln!("{}", error.0);
-        emit_hint(error.1);
+    if let Some(Err(err)) = &downloads {
+        events.emit(RunEvent::AuthStatus {
+            ok: false,
+            source: None,
+            error: Some((*err.detail).clone()),
+        });
+        if cli.report == ReportFormat::Json {
+            return fatal_with_detail(&mut report_out, cli.report, verbose, events, err.clone());
+        }
+        events.emit(RunEvent::Fatal {
+            error: (*err.detail).clone(),
+        });
+    } else if matches!(downloads, Some(Ok(_))) {
+        events.emit(RunEvent::AuthStatus {
+            ok: true,
+            source: None,
+            error: None,
+        });
     }
 
+    events.emit(RunEvent::PhaseChanged(RunPhase::Downloading));
     let concurrency = cli.jobs.min(planned.len());
     let session = session.as_ref();
     let downloads = &downloads;
@@ -536,42 +967,55 @@ pub(crate) async fn run_with_transport(
             .into_iter()
             .enumerate()
             .map(|(position, candidate)| {
-                let known = if force {
-                    None
-                } else {
-                    existing
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .remove(&candidate.id)
-                };
                 let existing = Arc::clone(&existing);
                 let invalid_existing = Arc::clone(&invalid_existing);
+                let cancel = cancel_rx.clone();
+                let ctx_events = Arc::clone(&ctx.events);
                 async move {
+                    if *cancel.borrow() {
+                        return None;
+                    }
+                    let known = if force {
+                        None
+                    } else {
+                        existing
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .remove(&candidate.id)
+                    };
                     if let Some(book) = known {
-                        return BookReport::exists(
+                        let report = BookReport::exists(
                             candidate.id,
                             book.path.display().to_string(),
                             book.bytes,
                             0,
                         );
+                        return Some((report, None));
                     }
                     let (creds, fetcher) = match downloads {
                         Some(Ok(downloads)) => downloads,
-                        Some(Err(error)) => {
-                            return BookReport::failed_with_kind(
-                                candidate.id,
-                                error.0.clone(),
-                                error.1,
-                                0,
-                            )
+                        Some(Err(err)) => {
+                            let detail = (*err.detail).clone();
+                            let report = attach_book_detail(
+                                BookReport::failed_with_kind(
+                                    candidate.id,
+                                    err.message.clone(),
+                                    err.kind,
+                                    0,
+                                ),
+                                Some(detail.clone()),
+                                verbose,
+                            );
+                            return Some((report, Some(detail)));
                         }
                         None => unreachable!("all books have already been saved"),
                     };
                     let overwrite_existing = force || invalid_existing.contains(&candidate.id);
-                    download_candidate(
+                    let pair = creds.as_pair();
+                    let (report, hint_detail) = download_candidate(
                         session.expect("session required for downloads"),
                         fetcher,
-                        creds,
+                        &pair,
                         target,
                         candidate,
                         force,
@@ -579,31 +1023,66 @@ pub(crate) async fn run_with_transport(
                         existing,
                         position + 1,
                         total_planned,
+                        verbose,
+                        ctx_events,
+                        cancel,
                     )
-                    .await
+                    .await;
+                    Some((report, hint_detail))
                 }
             }),
     )
     .buffered(concurrency);
     let mut books = Vec::new();
     // In JSON Lines mode, emit results immediately in plan order.
-    while let Some(book) = results.next().await {
+    while let Some(maybe_book) = results.next().await {
+        let Some((book, hint_detail)) = maybe_book else {
+            continue;
+        };
         if cli.report == ReportFormat::Jsonl {
-            report::emit_line(output, &book)?;
+            report::emit_line(&mut report_out, &book)?;
         }
-        if let Some(kind) = book.error_kind {
-            emit_hint_once(kind, &mut hinted_kinds);
+        // На `fatal_error` подсказка уже отправлена через `RunEvent::Fatal`.
+        let mut event_book = book.clone();
+        if !fatal_error && event_book.detail.is_none() {
+            if let Some(detail) = hint_detail {
+                event_book = event_book.with_detail(detail);
+            }
         }
+        events.emit(RunEvent::BookFinished(event_book));
         books.push(book);
     }
 
     let login_count = session.map_or(0, Session::generation);
-    let summary = write_summary(output, cli.report, &books, &query_errors, login_count)?;
+    let summary = write_summary(
+        &mut report_out,
+        cli.report,
+        &books,
+        &query_errors,
+        login_count,
+    )?;
+    events.emit(RunEvent::Finished(summary));
+    events.emit(RunEvent::PhaseChanged(RunPhase::Done));
     Ok(if fatal_error {
         EXIT_CONFIG
     } else {
         summary.exit_code()
     })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExistingCheck {
+    Valid,
+    Invalid,
+    IoError(String),
+}
+
+fn classify_existing_file(path: &Path) -> ExistingCheck {
+    match validate::check_book_file(path) {
+        Ok(()) => ExistingCheck::Valid,
+        Err(validate::ValidateError::Io(e)) => ExistingCheck::IoError(e.to_string()),
+        Err(_) => ExistingCheck::Invalid,
+    }
 }
 
 async fn start_downloads(
@@ -612,10 +1091,19 @@ async fn start_downloads(
     cached_creds: &mut Option<CredCache>,
     transport: Option<&Arc<dyn Transport>>,
     keyring: &dyn CredentialStore,
-) -> Result<((String, String), Fetcher), (String, ErrorKind)> {
+    ctx: &RunContext,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<(CachedCreds, Fetcher), PipeError> {
     let creds = match load_creds_once(cached_creds, cfg, keyring) {
         CredCache::Loaded(creds) => creds.clone(),
-        CredCache::Failed { message, .. } => return Err((message.clone(), ErrorKind::Login)),
+        CredCache::Failed { message, missing } => {
+            let code = if *missing {
+                ErrorCode::CredentialsMissing
+            } else {
+                ErrorCode::WrongCredentials
+            };
+            return Err(PipeError::new(code, message.clone()));
+        }
     };
     let fetcher = match transport {
         Some(custom) => Fetcher::with_transport(
@@ -624,16 +1112,26 @@ async fn start_downloads(
             session.timeouts,
         ),
         None => Fetcher::new(cfg.proxy.as_deref(), session.timeouts).map_err(|e| {
-            (
+            PipeError::new(
+                ErrorCode::NetworkOther,
                 format!("не удалось создать HTTP-клиент: {}", e.without_url()),
-                ErrorKind::Network,
             )
         })?,
     };
-    session.refresh(0, &creds).await.map_err(|e| {
-        let kind = e.kind();
-        (format!("ошибка авторизации: {e}"), kind)
-    })?;
+    session.update_credentials(creds.to_credentials()).await;
+    tokio::select! {
+        _ = wait_cancelled(cancel) => {
+            return Err(PipeError::new(
+                ErrorCode::Cancelled,
+                "операция отменена пользователем",
+            ));
+        }
+        res = session.refresh_with_interaction(0, ctx.interaction.as_ref(), 3) => {
+            res.map_err(|e| {
+                PipeError::from_detail(format!("ошибка авторизации: {e}"), e.error_detail())
+            })?;
+        }
+    }
     Ok((creds, fetcher))
 }
 
@@ -649,42 +1147,135 @@ async fn download_candidate(
     index: Arc<std::sync::Mutex<HashMap<u64, store::StoredBook>>>,
     progress_index: usize,
     progress_total: usize,
-) -> BookReport {
+    verbose: bool,
+    events: Arc<dyn EventSink>,
+    mut cancel: watch::Receiver<bool>,
+) -> (BookReport, Option<ErrorDetail>) {
     let id = candidate.id;
+    events.emit(RunEvent::DownloadState {
+        id,
+        state: BookPhase::Queued,
+    });
+    if *cancel.borrow() {
+        let err = PipeError::new(ErrorCode::Cancelled, "операция отменена пользователем");
+        let detail = (*err.detail).clone();
+        events.emit(RunEvent::DownloadState {
+            id,
+            state: BookPhase::Done,
+        });
+        return (
+            attach_book_detail(
+                BookReport::failed_with_kind(id, err.message, err.kind, 0),
+                Some(detail.clone()),
+                verbose,
+            ),
+            Some(detail),
+        );
+    }
     let deadline = Instant::now() + session.timeouts.per_book;
     // Честный attempts и при таймауте книги: счётчик инкрементится на каждой
     // попытке внутри download_book и переживает отмену по дедлайну.
     let attempt_counter = Arc::new(AtomicU32::new(0));
     // Закачка идёт в book-<id>.part в целевой папке; остаток переживает ретраи и запуски.
     let part_path = fetch::part_path_for(target, id);
-    let progress_ctx = fetch::ProgressCtx::new(progress_index, progress_total, id);
+    let progress_ctx = fetch::ProgressCtx::new(progress_index, progress_total, id)
+        .with_events(Arc::clone(&events));
     progress_ctx.maybe_emit(0, None);
     if let Err(error) = tokio::fs::create_dir_all(target).await {
-        return BookReport::failed_with_kind(
+        let code = errors::classify_io_error(&error).to_error_code();
+        let err = PipeError::from_io(code, format!("не удалось создать целевую папку: {error}"));
+        let detail = (*err.detail).clone();
+        events.emit(RunEvent::DownloadState {
             id,
-            format!("не удалось создать целевую папку: {error}"),
-            ErrorKind::Storage,
-            0,
+            state: BookPhase::Done,
+        });
+        return (
+            attach_book_detail(
+                BookReport::failed_with_kind(id, err.message, err.kind, 0),
+                Some(detail.clone()),
+                verbose,
+            ),
+            Some(detail),
         );
     }
-    let (download_guard, waited) = match acquire_download_guard(target, id, deadline).await {
-        Ok(guard) => guard,
-        Err(error) => {
-            return BookReport::failed_with_kind(
-                id,
-                format!("не удалось заблокировать загрузку книги: {error}"),
-                ErrorKind::Storage,
-                0,
-            )
-        }
-    };
-    let _download_guard = download_guard;
-    if waited && !overwrite_existing {
-        if let Ok(Some(book)) = store::find_existing(target, id) {
-            if book.bytes > 0 {
-                fetch::remove_download_artifacts(&part_path).await;
-                return BookReport::exists(id, book.path.display().to_string(), book.bytes, 0);
+    events.emit(RunEvent::DownloadState {
+        id,
+        state: BookPhase::WaitingLock,
+    });
+    let (download_guard, waited) =
+        match acquire_download_guard(target, id, deadline, &mut cancel).await {
+            Ok(guard) => guard,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                let err = PipeError::new(ErrorCode::Cancelled, "операция отменена пользователем");
+                let detail = (*err.detail).clone();
+                events.emit(RunEvent::DownloadState {
+                    id,
+                    state: BookPhase::Done,
+                });
+                return (
+                    attach_book_detail(
+                        BookReport::failed_with_kind(id, err.message, err.kind, 0),
+                        Some(detail.clone()),
+                        verbose,
+                    ),
+                    Some(detail),
+                );
             }
+            Err(error) => {
+                let code = if error.kind() == io::ErrorKind::TimedOut {
+                    ErrorCode::LockTimeout
+                } else {
+                    errors::classify_io_error(&error).to_error_code()
+                };
+                let err = PipeError::from_io(
+                    code,
+                    format!("не удалось заблокировать загрузку книги: {error}"),
+                );
+                let detail = (*err.detail).clone();
+                events.emit(RunEvent::DownloadState {
+                    id,
+                    state: BookPhase::Done,
+                });
+                return (
+                    attach_book_detail(
+                        BookReport::failed_with_kind(id, err.message, err.kind, 0),
+                        Some(detail.clone()),
+                        verbose,
+                    ),
+                    Some(detail),
+                );
+            }
+        };
+    events.emit(RunEvent::DownloadState {
+        id,
+        state: BookPhase::Locked,
+    });
+    if waited && !force_redownload {
+        let check_target = target.to_path_buf();
+        let check_validity = overwrite_existing;
+        let existing_valid = tokio::task::spawn_blocking(move || {
+            let book = store::find_existing(&check_target, id).ok().flatten()?;
+            if book.bytes == 0 {
+                return None;
+            }
+            if check_validity && validate::check_book_file(&book.path).is_err() {
+                return None;
+            }
+            Some(book)
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(book) = existing_valid {
+            fetch::remove_download_artifacts(&part_path).await;
+            events.emit(RunEvent::DownloadState {
+                id,
+                state: BookPhase::Done,
+            });
+            return (
+                BookReport::exists(id, book.path.display().to_string(), book.bytes, 0),
+                None,
+            );
         }
     }
     let had_part_before = if force_redownload {
@@ -695,22 +1286,49 @@ async fn download_candidate(
             .map(|meta| meta.len() > 0)
             .unwrap_or(false)
     };
-    let (payload, attempts) = match time::timeout_at(
-        deadline,
-        fetcher.download_book(
-            session,
-            id,
-            creds,
-            &attempt_counter,
-            &fetch::DownloadCtx {
-                part_path: &part_path,
-                force: force_redownload,
-                progress: Some(&progress_ctx),
-            },
-        ),
-    )
-    .await
-    {
+    events.emit(RunEvent::DownloadState {
+        id,
+        state: BookPhase::Downloading,
+    });
+    let download_ctx = fetch::DownloadCtx {
+        part_path: &part_path,
+        force: force_redownload,
+        progress: Some(&progress_ctx),
+    };
+    let download_result = tokio::select! {
+        _ = wait_cancelled(&mut cancel) => {
+            let err = PipeError::new(ErrorCode::Cancelled, "операция отменена пользователем");
+            let detail = (*err.detail).clone();
+            events.emit(RunEvent::DownloadState {
+                id,
+                state: BookPhase::Done,
+            });
+            return (
+                attach_book_detail(
+                    BookReport::failed_with_kind(
+                        id,
+                        err.message,
+                        err.kind,
+                        attempt_counter.load(Ordering::Relaxed),
+                    ),
+                    Some(detail.clone()),
+                    verbose,
+                ),
+                Some(detail),
+            );
+        }
+        res = time::timeout_at(
+            deadline,
+            fetcher.download_book(
+                session,
+                id,
+                creds,
+                &attempt_counter,
+                &download_ctx,
+            ),
+        ) => res,
+    };
+    let (payload, attempts) = match download_result {
         Ok(Ok(result)) => result,
         Ok(Err((e, attempts))) => {
             if e.kind() == ErrorKind::Validation && !had_part_before {
@@ -718,46 +1336,109 @@ async fn download_candidate(
                 // мусор не нужен. Ранее скачанный .part не трогаем.
                 fetch::remove_download_artifacts(&part_path).await;
             }
-            return BookReport::failed_with_kind(id, e.to_string(), e.kind(), attempts);
+            let detail = e.error_detail();
+            events.emit(RunEvent::DownloadState {
+                id,
+                state: BookPhase::Done,
+            });
+            return (
+                attach_book_detail(
+                    BookReport::failed_with_kind(id, e.to_string(), e.kind(), attempts),
+                    Some(detail.clone()),
+                    verbose,
+                ),
+                Some(detail),
+            );
         }
         Err(_) => {
-            return BookReport::failed_with_kind(
+            let err = PipeError::new(ErrorCode::ReadTimeout, "превышен общий таймаут книги");
+            let detail = (*err.detail).clone();
+            events.emit(RunEvent::DownloadState {
                 id,
-                "превышен общий таймаут книги".into(),
-                ErrorKind::Network,
-                attempt_counter.load(Ordering::Relaxed),
-            )
+                state: BookPhase::Done,
+            });
+            return (
+                attach_book_detail(
+                    BookReport::failed_with_kind(
+                        id,
+                        err.message,
+                        err.kind,
+                        attempt_counter.load(Ordering::Relaxed),
+                    ),
+                    Some(detail.clone()),
+                    verbose,
+                ),
+                Some(detail),
+            );
         }
     };
 
     let downloaded = tokio::fs::metadata(&payload).await.map_or(0, |m| m.len());
     progress_ctx.finish(downloaded, (downloaded > 0).then_some(downloaded));
 
+    events.emit(RunEvent::DownloadState {
+        id,
+        state: BookPhase::Validating,
+    });
     let target = target.to_path_buf();
+    let save_events = Arc::clone(&events);
     // Сохранение (валидация, SHA-256, атомарная публикация) не обрываем по
-    // сетевому дедлайну и дожидаемся blocking-задачи: иначе уже опубликованная
-    // книга могла бы сопровождаться отчётом failed/timeout или полный .part
-    // удалялся бы под работающим потоком.
-    match tokio::task::spawn_blocking(move || {
-        save_candidate(target, candidate, payload, overwrite_existing, index)
+    // сетевому дедлайну или Ctrl+C и передаём `download_guard` внутрь blocking-задачи,
+    // чтобы блокировка удерживалась строго до завершения записи.
+    let result = match tokio::task::spawn_blocking(move || {
+        save_candidate_with_events(
+            target,
+            candidate,
+            payload,
+            overwrite_existing,
+            index,
+            Some(download_guard),
+            Some(save_events.as_ref()),
+        )
     })
     .await
     {
-        Ok(Ok((store::WriteOutcome::Written(book), sha256))) => {
+        Ok(Ok((store::WriteOutcome::Written(book), sha256))) => (
             BookReport::ok(id, book.path.display().to_string(), book.bytes, attempts)
-                .with_sha256(sha256)
-        }
-        Ok(Ok((store::WriteOutcome::Exists(book), _))) => {
-            BookReport::exists(id, book.path.display().to_string(), book.bytes, attempts)
-        }
-        Ok(Err((error, kind))) => BookReport::failed_with_kind(id, error, kind, attempts),
-        Err(e) => BookReport::failed_with_kind(
-            id,
-            format!("задача записи завершилась с ошибкой: {e}"),
-            ErrorKind::Storage,
-            attempts,
+                .with_sha256(sha256),
+            None,
         ),
-    }
+        Ok(Ok((store::WriteOutcome::Exists(book), _))) => (
+            BookReport::exists(id, book.path.display().to_string(), book.bytes, attempts),
+            None,
+        ),
+        Ok(Err(err)) => {
+            let detail = (*err.detail).clone();
+            (
+                attach_book_detail(
+                    BookReport::failed_with_kind(id, err.message, err.kind, attempts),
+                    Some(detail.clone()),
+                    verbose,
+                ),
+                Some(detail),
+            )
+        }
+        Err(e) => {
+            let err = PipeError::new(
+                ErrorCode::StorageIo,
+                format!("задача записи завершилась с ошибкой: {e}"),
+            );
+            let detail = (*err.detail).clone();
+            (
+                attach_book_detail(
+                    BookReport::failed_with_kind(id, err.message, err.kind, attempts),
+                    Some(detail.clone()),
+                    verbose,
+                ),
+                Some(detail),
+            )
+        }
+    };
+    events.emit(RunEvent::DownloadState {
+        id,
+        state: BookPhase::Done,
+    });
+    result
 }
 
 struct DownloadGuard {
@@ -776,7 +1457,14 @@ async fn acquire_download_guard(
     target: &Path,
     id: u64,
     deadline: Instant,
+    cancel: &mut watch::Receiver<bool>,
 ) -> io::Result<(DownloadGuard, bool)> {
+    if *cancel.borrow() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "операция отменена",
+        ));
+    }
     let path = target.join(format!(".flibusta-{id}.download.lock"));
     // Файл намеренно не удаляется в Drop: unlink под другим ожидающим процессом
     // привёл бы к гонке, где третий процесс создаёт новый inode и берёт второй lock.
@@ -799,13 +1487,27 @@ async fn acquire_download_guard(
         return Ok((DownloadGuard { _file: file }, false));
     }
     loop {
+        if *cancel.borrow() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "операция отменена",
+            ));
+        }
         if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "не удалось дождаться блокировки загрузки книги",
             ));
         }
-        time::sleep(Duration::from_millis(50)).await;
+        tokio::select! {
+            _ = wait_cancelled(cancel) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "операция отменена",
+                ));
+            }
+            _ = time::sleep(Duration::from_millis(50)) => {}
+        }
         match file.try_lock_exclusive() {
             Ok(()) => return Ok((DownloadGuard { _file: file }, true)),
             Err(error) if is_lock_contended(&error) => {}
@@ -814,32 +1516,58 @@ async fn acquire_download_guard(
     }
 }
 
+#[cfg(test)]
 fn save_candidate(
     target: PathBuf,
     candidate: Candidate,
     part_path: PathBuf,
     force: bool,
     index: Arc<std::sync::Mutex<HashMap<u64, store::StoredBook>>>,
-) -> Result<(store::WriteOutcome, Option<String>), (String, ErrorKind)> {
+    download_guard: Option<DownloadGuard>,
+) -> Result<(store::WriteOutcome, Option<String>), PipeError> {
+    save_candidate_with_events(
+        target,
+        candidate,
+        part_path,
+        force,
+        index,
+        download_guard,
+        None,
+    )
+}
+
+fn save_candidate_with_events(
+    target: PathBuf,
+    candidate: Candidate,
+    part_path: PathBuf,
+    force: bool,
+    index: Arc<std::sync::Mutex<HashMap<u64, store::StoredBook>>>,
+    _download_guard: Option<DownloadGuard>,
+    events: Option<&dyn EventSink>,
+) -> Result<(store::WriteOutcome, Option<String>), PipeError> {
     let payload = std::fs::File::open(&part_path).map_err(|e| {
-        (
-            format!("не удалось открыть загруженный файл: {e}"),
-            ErrorKind::Storage,
-        )
+        let code = errors::classify_io_error(&e).to_error_code();
+        PipeError::from_io(code, format!("не удалось открыть загруженный файл: {e}"))
     })?;
-    let mut book = match validate::extract_book(payload) {
-        Ok(book) => book,
+    let staged = match validate::extract_book_in(payload, &target) {
+        Ok(staged) => staged,
         Err(e) => {
             // Битый FB2/ZIP удаляем; ошибку чтения (Storage) не считаем порчей
             // и оставляем .part для повторного сохранения без перезагрузки.
             if e.kind() == ErrorKind::Validation {
                 fetch::remove_download_artifacts_sync(&part_path);
             }
-            return Err((e.to_string(), e.kind()));
+            return Err(PipeError::new(validate_error_code(&e), e.to_string()));
         }
     };
     let id = candidate.id;
-    let fb2_author = book.metadata.authors.join(", ");
+    if let Some(events) = events {
+        events.emit(RunEvent::DownloadState {
+            id,
+            state: BookPhase::Saving,
+        });
+    }
+    let fb2_author = staged.metadata.authors.join(", ");
     let author = if !fb2_author.trim().is_empty() {
         fb2_author
     } else {
@@ -848,24 +1576,49 @@ fn save_candidate(
             .filter(|a| !a.trim().is_empty())
             .unwrap_or_else(|| "Неизвестный автор".into())
     };
-    let title = book
+    let title = staged
         .metadata
         .title
         .clone()
-        .or_else(|| (!candidate.title.is_empty()).then_some(candidate.title))
+        .or_else(|| (!candidate.title.trim().is_empty()).then_some(candidate.title))
         .unwrap_or_else(|| format!("book-{id}"));
-    // Серия из FB2-метаданных осмысленно используется в имени файла.
-    let name = store::file_name_for(id, &author, &title, book.metadata.sequence.as_ref());
-    let (outcome, sha256) =
-        store::save_indexed_with_sha256(&target, id, &name, &mut book.file, force, &index)
-            .map_err(|e| {
-                (
-                    format!("не удалось сохранить {}: {e}", target.join(name).display()),
-                    ErrorKind::Storage,
-                )
-            })?;
+    // Серия из FB2-метаданных осмысленно используется в имени файла с учётом MAX_PATH.
+    let name = store::file_name_in_dir(
+        &target,
+        id,
+        &author,
+        &title,
+        staged.metadata.sequence.as_ref(),
+    )
+    .map_err(|e| {
+        let code = errors::classify_io_error(&e).to_error_code();
+        PipeError::from_io(code, format!("не удалось сформировать имя файла: {e}"))
+    })?;
+    let (outcome, sha256) = match staged.payload {
+        validate::BookPayload::Staged(file) => store::save_staged_indexed_with_sha256(
+            &target,
+            id,
+            &name,
+            file.temp,
+            file.bytes,
+            Some(file.sha256),
+            force,
+            &index,
+        ),
+        validate::BookPayload::File(mut file) => {
+            let res = store::save_indexed_with_sha256(&target, id, &name, &mut file, force, &index);
+            drop(file);
+            res
+        }
+    }
+    .map_err(|e| {
+        let code = errors::classify_io_error(&e).to_error_code();
+        PipeError::from_io(
+            code,
+            format!("не удалось сохранить {}: {e}", target.join(&name).display()),
+        )
+    })?;
     // Публикация состоялась (или книга уже была): .part больше не нужен.
-    drop(book.file);
     fetch::remove_download_artifacts_sync(&part_path);
     let written = matches!(outcome, store::WriteOutcome::Written(_));
     Ok((outcome, if written { sha256 } else { None }))
@@ -899,29 +1652,8 @@ fn write_summary(
     Ok(summary)
 }
 
-fn print_plan(planned: &[Candidate]) {
-    eprintln!("план: {} книг(и)", planned.len());
-    for candidate in planned {
-        let order = candidate
-            .order
-            .map(|number| format!("{number}. "))
-            .unwrap_or_default();
-        let author = candidate
-            .author
-            .as_ref()
-            .map(|name| format!(" — {name}"))
-            .unwrap_or_default();
-        let title = if candidate.title.is_empty() {
-            "(название уточнится при закачке)"
-        } else {
-            &candidate.title
-        };
-        eprintln!("  [{:>8}] {order}{title}{author}", candidate.id);
-    }
-}
-
 /// Разрешает свободный текст в список книг.
-type ResolveResult = Result<Vec<Candidate>, (String, ErrorKind)>;
+type ResolveResult = Result<Vec<Candidate>, PipeError>;
 
 fn is_fatal_resolve_error(kind: ErrorKind) -> bool {
     matches!(
@@ -930,10 +1662,12 @@ fn is_fatal_resolve_error(kind: ErrorKind) -> bool {
     )
 }
 
-fn merge_nonfatal_error(saved: &mut Option<(String, ErrorKind)>, next: (String, ErrorKind)) {
+fn merge_nonfatal_error(saved: &mut Option<PipeError>, next: PipeError) {
     let replace = match saved {
         None => true,
-        Some((_, ErrorKind::Validation)) => !matches!(next.1, ErrorKind::Validation),
+        Some(prev) if matches!(prev.kind, ErrorKind::Validation) => {
+            !matches!(next.kind, ErrorKind::Validation)
+        }
         Some(_) => false,
     };
     if replace {
@@ -946,37 +1680,38 @@ async fn resolve_text(
     creds: Option<&(String, String)>,
     text: &str,
     intent: Intent,
+    events: &dyn EventSink,
 ) -> ResolveResult {
     match intent {
         Intent::Author => resolve_author(session, creds, text).await,
         Intent::Cycle => resolve_cycle(session, creds, text).await,
-        Intent::Title => resolve_title(session, creds, text).await,
+        Intent::Title => resolve_title(session, creds, text, events).await,
         Intent::Auto => {
             // Порядок: автор → цикл → название. Автор самый узкий, название — самый шумный.
             // Неоднозначность автора или цикла (Validation) не роняет цепочку: пробуем
             // дальше, а фатальные Network/Cloudflare/Login останавливают цепочку сразу.
-            let mut saved_error: Option<(String, ErrorKind)> = None;
+            let mut saved_error: Option<PipeError> = None;
             match resolve_author(session, creds, text).await {
                 Ok(found) if !found.is_empty() => return Ok(found),
                 Ok(_) => {}
-                Err(error) if is_fatal_resolve_error(error.1) => return Err(error),
+                Err(error) if is_fatal_resolve_error(error.kind) => return Err(error),
                 Err(error) => merge_nonfatal_error(&mut saved_error, error),
             }
             match resolve_cycle(session, creds, text).await {
                 Ok(found) if !found.is_empty() => return Ok(found),
                 Ok(_) => {}
-                Err(error) if is_fatal_resolve_error(error.1) => return Err(error),
+                Err(error) if is_fatal_resolve_error(error.kind) => return Err(error),
                 Err(error) => merge_nonfatal_error(&mut saved_error, error),
             }
-            match resolve_title(session, creds, text).await {
+            match resolve_title(session, creds, text, events).await {
                 Ok(found) if !found.is_empty() => Ok(found),
                 Ok(_) => match saved_error {
                     Some(error) => Err(error),
                     None => Ok(Vec::new()),
                 },
-                Err(error) if is_fatal_resolve_error(error.1) => Err(error),
+                Err(error) if is_fatal_resolve_error(error.kind) => Err(error),
                 Err(error) => match saved_error {
-                    Some(prev) if !matches!(prev.1, ErrorKind::Validation) => Err(prev),
+                    Some(prev) if !matches!(prev.kind, ErrorKind::Validation) => Err(prev),
                     _ => Err(error),
                 },
             }
@@ -993,7 +1728,7 @@ async fn resolve_author(
     let html = session
         .get_text_search(&url, creds)
         .await
-        .map_err(|e| (e.to_string(), e.kind()))?;
+        .map_err(|e| PipeError::from_detail(e.to_string(), e.error_detail()))?;
     let authors = resolve::parse_authors(&html);
     if authors.is_empty() {
         return Ok(Vec::new());
@@ -1014,16 +1749,16 @@ async fn resolve_author(
             .take(8)
             .map(|a| format!("  [/a/{}] {}", a.id, a.name))
             .collect();
-        return Err((
+        return Err(PipeError::new(
+            ErrorCode::QueryAmbiguous,
             format!("несколько авторов, уточни:\n{}", list.join("\n")),
-            ErrorKind::Validation,
         ));
     };
 
     let page = session
         .get_text_search(&resolve::author_url(target.id), creds)
         .await
-        .map_err(|e| (e.to_string(), e.kind()))?;
+        .map_err(|e| PipeError::from_detail(e.to_string(), e.error_detail()))?;
     // parse_author_page ограничивает сбор блоком произведений и схлопывает
     // издания одного названия по D10 (разные тома сохраняются).
     let mut books = resolve::parse_author_page(&page);
@@ -1042,7 +1777,7 @@ async fn resolve_cycle(
     let html = session
         .get_text_search(&url, creds)
         .await
-        .map_err(|e| (e.to_string(), e.kind()))?;
+        .map_err(|e| PipeError::from_detail(e.to_string(), e.error_detail()))?;
     let cycles = resolve::parse_cycles(&html);
     if cycles.is_empty() {
         return Ok(Vec::new());
@@ -1077,16 +1812,16 @@ async fn resolve_cycle(
                 )
             })
             .collect();
-        return Err((
+        return Err(PipeError::new(
+            ErrorCode::QueryAmbiguous,
             format!("несколько циклов, уточни:\n{}", list.join("\n")),
-            ErrorKind::Validation,
         ));
     };
 
     let page = session
         .get_text_search(&resolve::cycle_url(target.id), creds)
         .await
-        .map_err(|e| (e.to_string(), e.kind()))?;
+        .map_err(|e| PipeError::from_detail(e.to_string(), e.error_detail()))?;
     let books = resolve::parse_sequence_page(&page);
     Ok(resolve::dedupe_by_title(books))
 }
@@ -1095,12 +1830,13 @@ async fn resolve_title(
     session: &Session,
     creds: Option<&(String, String)>,
     title: &str,
+    events: &dyn EventSink,
 ) -> ResolveResult {
     let url = resolve::search_books_url(title);
     let html = session
         .get_text_search(&url, creds)
         .await
-        .map_err(|e| (e.to_string(), e.kind()))?;
+        .map_err(|e| PipeError::from_detail(e.to_string(), e.error_detail()))?;
     let books = resolve::parse_books(&html);
     if books.is_empty() {
         return Ok(Vec::new());
@@ -1113,13 +1849,17 @@ async fn resolve_title(
             .take(5)
             .map(|c| format!("  [{}] {}", c.id, c.title))
             .collect();
-        eprintln!(
-            "выбрано издание [{}] {}, отброшено {}: \n{}",
-            best.id,
-            best.title,
-            rest.len(),
-            dropped.join("\n")
-        );
+        events.emit(RunEvent::Warning {
+            code: ErrorCode::Unknown,
+            message: format!(
+                "выбрано издание [{}] {}, отброшено {}: \n{}",
+                best.id,
+                best.title,
+                rest.len(),
+                dropped.join("\n")
+            ),
+            hint: None,
+        });
     }
     Ok(vec![best])
 }
@@ -1316,10 +2056,11 @@ mod tests {
         });
         let session =
             Session::with_transport("http://mock.local", Timeouts::default(), t1).unwrap();
-        let (_, kind) = resolve_text(&session, None, "Запрос", Intent::Auto)
+        let silent = crate::events::SilentEventSink;
+        let err = resolve_text(&session, None, "Запрос", Intent::Auto, &silent)
             .await
             .unwrap_err();
-        assert_eq!(kind, ErrorKind::Cloudflare);
+        assert_eq!(err.kind, ErrorKind::Cloudflare);
 
         // 2. Cloudflare on author => stops immediately (no cycle/title calls).
         let t2 = Arc::new(AutoErrorTransport {
@@ -1332,10 +2073,10 @@ mod tests {
             Arc::clone(&t2) as Arc<dyn Transport>,
         )
         .unwrap();
-        let (_, kind) = resolve_text(&session, None, "Запрос", Intent::Auto)
+        let err = resolve_text(&session, None, "Запрос", Intent::Auto, &silent)
             .await
             .unwrap_err();
-        assert_eq!(kind, ErrorKind::Cloudflare);
+        assert_eq!(err.kind, ErrorKind::Cloudflare);
         assert_eq!(t2.non_author_calls.load(Ordering::SeqCst), 0);
     }
 
@@ -1360,6 +2101,7 @@ mod tests {
             part,
             false,
             index,
+            None,
         )
         .unwrap();
         let store::WriteOutcome::Written(saved) = outcome else {
@@ -1394,13 +2136,21 @@ mod tests {
     async fn download_guard_serializes_same_id() {
         let dir = tempfile::tempdir().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        let (guard, waited) = acquire_download_guard(dir.path(), 7, deadline)
+        let (_tx, mut rx) = watch::channel(false);
+        let (guard, waited) = acquire_download_guard(dir.path(), 7, deadline, &mut rx)
             .await
             .unwrap();
         assert!(!waited);
         let dir_path = dir.path().to_path_buf();
+        let mut rx_waiter = rx.clone();
         let waiter = tokio::spawn(async move {
-            acquire_download_guard(&dir_path, 7, Instant::now() + Duration::from_secs(5)).await
+            acquire_download_guard(
+                &dir_path,
+                7,
+                Instant::now() + Duration::from_secs(5),
+                &mut rx_waiter,
+            )
+            .await
         });
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(!waiter.is_finished());
@@ -1408,6 +2158,96 @@ mod tests {
         let (guard2, waited2) = waiter.await.unwrap().unwrap();
         assert!(waited2);
         drop(guard2);
+    }
+
+    #[tokio::test]
+    async fn cancel_interrupts_acquire_download_guard() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = watch::channel(false);
+        let (guard, _) = acquire_download_guard(
+            dir.path(),
+            19,
+            Instant::now() + Duration::from_secs(10),
+            &mut rx,
+        )
+        .await
+        .unwrap();
+        let dir_path = dir.path().to_path_buf();
+        let mut rx_waiter = rx.clone();
+        let waiter = tokio::spawn(async move {
+            acquire_download_guard(
+                &dir_path,
+                19,
+                Instant::now() + Duration::from_secs(10),
+                &mut rx_waiter,
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        tx.send(true).unwrap();
+        let err = waiter.await.unwrap().err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn start_downloads_fatal_json_emits_fatal_report_with_optional_detail() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_cred = dir.path().join("missing.cred");
+        for verbose in [false, true] {
+            let transport = MockTransport::new();
+            let mut args = vec![
+                "flibusta-rs",
+                "--library",
+                dir.path().to_str().unwrap(),
+                "--cred",
+                missing_cred.to_str().unwrap(),
+                "--report",
+                "json",
+            ];
+            if verbose {
+                args.push("--report-verbose");
+            }
+            args.push("42");
+            let cli = Cli::parse_from(args);
+            let mut out = Vec::new();
+            let code = run_with_transport(
+                cli,
+                "http://mock.local",
+                Some(Arc::new(transport)),
+                &mut out,
+                true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(code, 2);
+            let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(value["mode"], "fatal");
+            assert_eq!(value["error_kind"], "login");
+            assert_eq!(value.get("detail").is_some(), verbose);
+            if verbose {
+                assert_eq!(value["detail"]["code"], "credentials_missing");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn classify_existing_file_reports_io_error_without_invalidating() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book.fb2");
+        std::fs::write(&path, VALID_FB2).unwrap();
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(matches!(
+            classify_existing_file(&path),
+            ExistingCheck::IoError(_)
+        ));
     }
 
     #[test]
@@ -1434,5 +2274,116 @@ mod tests {
         assert_eq!(value["error_kind"], "cloudflare");
         assert_eq!(value["error"], "заблокировано");
         assert!(value.get("hint").is_none(), "отчёт не меняет схему");
+    }
+
+    #[tokio::test]
+    async fn run_with_transport_context_emits_channel_events_and_writes_report_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred = dir.path().join("cred");
+        std::fs::write(&cred, "FLIBUSTA_USER=u\nFLIBUSTA_PASS=p\n").unwrap();
+        let report_path = dir.path().join("reports").join("out.json");
+
+        let transport = MockTransport::new()
+            .with_text(
+                "http://mock.local/p/login",
+                200,
+                b"<a href=\"/user/logout\">out</a>".to_vec(),
+            )
+            .with_file("http://mock.local/b/42/download", VALID_FB2.to_vec());
+
+        let cli = Cli::parse_from([
+            "flibusta-rs",
+            "--library",
+            dir.path().to_str().unwrap(),
+            "--cred",
+            cred.to_str().unwrap(),
+            "--report",
+            "json",
+            "--report-file",
+            report_path.to_str().unwrap(),
+            "42",
+        ]);
+        let (sink, mut rx) = crate::events::ChannelEventSink::channel(16);
+        let ctx = RunContext::silent().with_events(Arc::new(sink));
+        let mut sink_out = io::sink();
+        let code = run_with_transport_context(
+            &cli,
+            Some("http://mock.local/"),
+            Some(Arc::new(transport)),
+            &mut sink_out,
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+
+        let mut saw_phase = false;
+        let mut saw_plan = false;
+        let mut saw_book = false;
+        let mut saw_finished = false;
+        while let Some(event) = rx.try_recv() {
+            match event {
+                RunEvent::PhaseChanged(_) => saw_phase = true,
+                RunEvent::PlanReady { books, .. } => {
+                    assert_eq!(books.len(), 1);
+                    assert_eq!(books[0].id, 42);
+                    saw_plan = true;
+                }
+                RunEvent::BookFinished(report) => {
+                    assert_eq!(report.id, 42);
+                    assert_eq!(report.status, report::Status::Ok);
+                    saw_book = true;
+                }
+                RunEvent::Finished(summary) => {
+                    assert_eq!(summary.ok, 1);
+                    saw_finished = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_phase && saw_plan && saw_book && saw_finished);
+
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&report_path).unwrap()).unwrap();
+        assert_eq!(saved["summary"]["ok"], 1);
+        assert_eq!(saved["books"][0]["id"], 42);
+    }
+
+    #[tokio::test]
+    async fn run_with_transport_context_accepts_silent_sink() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred = dir.path().join("cred");
+        std::fs::write(&cred, "FLIBUSTA_USER=u\nFLIBUSTA_PASS=p\n").unwrap();
+        let transport = MockTransport::new()
+            .with_text(
+                "http://mock.local/p/login",
+                200,
+                b"<a href=\"/user/logout\">out</a>".to_vec(),
+            )
+            .with_file("http://mock.local/b/42/download", VALID_FB2.to_vec());
+        let cli = Cli::parse_from([
+            "flibusta-rs",
+            "--library",
+            dir.path().to_str().unwrap(),
+            "--cred",
+            cred.to_str().unwrap(),
+            "--report",
+            "json",
+            "42",
+        ]);
+        let ctx = RunContext::silent();
+        let mut out = Vec::new();
+        let code = run_with_transport_context(
+            &cli,
+            Some("http://mock.local/"),
+            Some(Arc::new(transport)),
+            &mut out,
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(code, 0);
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["summary"]["ok"], 1);
     }
 }

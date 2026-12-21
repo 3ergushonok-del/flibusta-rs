@@ -7,7 +7,7 @@ use std::path::PathBuf;
 ///
 /// Одна сессия на весь пакет, ретраи с экспоненциальной паузой,
 /// раздельные таймауты, проверка целостности и JSON-отчёт.
-#[derive(Debug, Parser)]
+#[derive(Debug, Clone, Parser)]
 #[command(
     name = "flibusta-rs",
     version,
@@ -63,6 +63,10 @@ pub struct Cli {
     #[arg(long, value_name = "FORMAT", default_value = "jsonl")]
     pub report: ReportFormat,
 
+    /// Включать подробный объект `detail` (код, категория, подсказка) в ошибки отчёта
+    #[arg(long)]
+    pub report_verbose: bool,
+
     /// Каталог библиотеки (переопределяет значение по умолчанию)
     #[arg(long, value_name = "DIR")]
     pub library: Option<PathBuf>,
@@ -93,6 +97,18 @@ pub struct Cli {
     /// из --from-report (все id) или из всех файлов целевой папки
     #[arg(long)]
     pub check: bool,
+
+    /// Принудительно запустить интерактивный TUI-интерфейс (ошибка 2 без TTY)
+    #[arg(long, conflicts_with = "no_tui")]
+    pub tui: bool,
+
+    /// Отключить автозапуск TUI и работать в классическом CLI-режиме
+    #[arg(long, conflicts_with = "tui")]
+    pub no_tui: bool,
+
+    /// Сохранить JSON/JSONL-отчёт в файл (удобно при активном TUI)
+    #[arg(long, value_name = "FILE")]
+    pub report_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Subcommand)]
@@ -101,6 +117,8 @@ pub enum Command {
     Setup(SetupArgs),
     /// Самодиагностика: конфиг, зеркало/прокси, авторизация и запись в библиотеку
     Doctor(DoctorArgs),
+    /// Интерактивный TUI-интерфейс (требует сборки с `--features tui`)
+    Tui,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -350,5 +368,49 @@ mod tests {
         let cli = Cli::try_parse_from(["flibusta-rs", "--title", "--", "doctor"]).unwrap();
         assert!(cli.command.is_none());
         assert_eq!(cli.books, vec!["doctor"]);
+        assert!(!cli.report_verbose);
+
+        let cli =
+            Cli::try_parse_from(["flibusta-rs", "--report", "json", "--report-verbose", "42"])
+                .unwrap();
+        assert!(cli.report_verbose);
+        assert_eq!(cli.report, ReportFormat::Json);
+    }
+
+    #[test]
+    fn parses_tui_subcommand_and_flags() {
+        let cli = Cli::try_parse_from(["flibusta-rs", "tui"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Tui)));
+        assert!(!cli.tui);
+        assert!(!cli.no_tui);
+        assert!(cli.report_file.is_none());
+
+        let cli = Cli::try_parse_from([
+            "flibusta-rs",
+            "--tui",
+            "--report-file",
+            "/tmp/out.jsonl",
+            "42",
+        ])
+        .unwrap();
+        assert!(cli.command.is_none());
+        assert!(cli.tui);
+        assert!(!cli.no_tui);
+        assert_eq!(
+            cli.report_file.as_deref(),
+            Some(std::path::Path::new("/tmp/out.jsonl"))
+        );
+        assert_eq!(cli.books, vec!["42"]);
+
+        let cli = Cli::try_parse_from(["flibusta-rs", "--no-tui", "42"]).unwrap();
+        assert!(!cli.tui);
+        assert!(cli.no_tui);
+
+        assert!(Cli::try_parse_from(["flibusta-rs", "--tui", "--no-tui", "42"]).is_err());
+
+        // Заголовок книги "tui" через `--` не трактуется как подкоманда.
+        let cli = Cli::try_parse_from(["flibusta-rs", "--title", "--", "tui"]).unwrap();
+        assert!(cli.command.is_none());
+        assert_eq!(cli.books, vec!["tui"]);
     }
 }
