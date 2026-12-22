@@ -1,6 +1,8 @@
 //! Shared HTTP client and coordinated refresh for an authenticated batch.
 
 use std::{
+    fs,
+    path::PathBuf,
     sync::{
         atomic::{AtomicU32, AtomicU64, Ordering},
         Arc, LazyLock,
@@ -31,6 +33,29 @@ const REFRESH_ERROR_TTL: Duration = Duration::from_secs(60);
 /// Верхняя граница ожидания по Retry-After: серверный 3600 не должен
 /// съедать весь бюджет книги/поиска.
 pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+
+/// Path to the persisted Flibusta session cookies. `FLIBUSTA_SESSION_FILE`
+/// overrides it; otherwise a sibling of an explicit `FLIBUSTA_CONFIG`, or the
+/// platform cache directory for the default configuration.
+pub fn default_cookie_file() -> Option<PathBuf> {
+    if let Ok(raw) = std::env::var("FLIBUSTA_SESSION_FILE") {
+        let raw = raw.trim();
+        if !raw.is_empty() {
+            return Some(PathBuf::from(raw));
+        }
+    }
+    if let Ok(raw) = std::env::var("FLIBUSTA_CONFIG") {
+        let raw = raw.trim();
+        if !raw.is_empty() {
+            let path = PathBuf::from(raw);
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                return Some(parent.join("session.cookies"));
+            }
+        }
+    }
+    directories::ProjectDirs::from("ru", "3ergushonok", "flibusta-rs")
+        .map(|dirs| dirs.cache_dir().join("session.cookies"))
+}
 
 #[derive(Clone, Debug, thiserror::Error)]
 pub enum SessionError {
@@ -130,6 +155,7 @@ pub struct Session {
     refresh_lock: AsyncMutex<()>,
     refresh_error: std::sync::Mutex<Option<(SessionError, Instant)>>,
     creds: std::sync::Mutex<Option<Credentials>>,
+    cookie_file: Option<PathBuf>,
     pub timeouts: Timeouts,
 }
 
@@ -214,6 +240,7 @@ impl Session {
             refresh_lock: AsyncMutex::new(()),
             refresh_error: std::sync::Mutex::new(None),
             creds: std::sync::Mutex::new(None),
+            cookie_file: None,
             timeouts,
         })
     }
@@ -234,8 +261,58 @@ impl Session {
             refresh_lock: AsyncMutex::new(()),
             refresh_error: std::sync::Mutex::new(None),
             creds: std::sync::Mutex::new(None),
+            cookie_file: None,
             timeouts,
         })
+    }
+
+    /// Load persisted cookies from `path` and save refreshed cookies there
+    /// after a successful login. The file is private (0600 on Unix).
+    pub fn with_cookie_file(mut self, path: PathBuf) -> Self {
+        self.cookie_file = Some(path);
+        self.load_cookies();
+        self
+    }
+
+    fn load_cookies(&self) {
+        let Some(path) = &self.cookie_file else {
+            return;
+        };
+        let Ok(text) = fs::read_to_string(path) else {
+            return;
+        };
+        for line in text.lines() {
+            let pair = line.trim();
+            if pair.is_empty() || pair.starts_with('#') || !pair.contains('=') {
+                continue;
+            }
+            self.jar
+                .add_cookie_str(&format!("{pair}; Path=/"), &self.base);
+        }
+    }
+
+    fn save_cookies(&self) {
+        let Some(path) = &self.cookie_file else {
+            return;
+        };
+        let Some(cookies) = self.jar.cookies(&self.base) else {
+            return;
+        };
+        let Ok(text) = cookies.to_str() else {
+            return;
+        };
+        let mut lines: Vec<&str> = text
+            .split(';')
+            .map(str::trim)
+            .filter(|pair| !pair.is_empty() && pair.contains('='))
+            .collect();
+        if lines.is_empty() {
+            return;
+        }
+        lines.sort_unstable();
+        let mut body = lines.join("\n");
+        body.push('\n');
+        let _ = crate::settings::write_atomic_private(path, body.as_bytes());
     }
 
     /// Сбрасывает кэшированную ошибку refresh, чтобы повторный вызов
@@ -450,6 +527,7 @@ impl Session {
         let (form_build_id, form_id) = {
             let parsed = Html::parse_document(&page);
             if has_logout_link(&parsed) {
+                self.save_cookies();
                 return Ok(());
             }
             login_fields(&parsed)?
@@ -489,6 +567,7 @@ impl Session {
         if has_logout_link(&parsed)
             || (after.is_some() && after != before && login_form(&parsed).is_none())
         {
+            self.save_cookies();
             Ok(())
         } else {
             Err(SessionError::LoginRejected)
@@ -1454,5 +1533,43 @@ mod tests {
         assert!(r2.unwrap().is_ok());
         assert_eq!(interaction.prompts.load(Ordering::SeqCst), 1);
         assert_eq!(session.generation(), 1);
+    }
+
+    #[test]
+    fn cookie_file_loads_and_saves_private_session_cookies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.cookies");
+        fs::write(&path, "SESSabc=1\nPERSISTENT_LOGIN=2\n").unwrap();
+
+        let session = Session::with_transport(
+            "https://mirror",
+            Timeouts::default(),
+            Arc::new(crate::transport::MockTransport::new()),
+        )
+        .unwrap()
+        .with_cookie_file(path.clone());
+
+        let loaded = session
+            .jar
+            .cookies(&session.base)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(loaded.contains("SESSabc=1"));
+        assert!(loaded.contains("PERSISTENT_LOGIN=2"));
+
+        session.save_cookies();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("SESSabc=1"));
+        assert!(saved.contains("PERSISTENT_LOGIN=2"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 }

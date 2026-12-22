@@ -349,10 +349,16 @@ fn build_session(
             format!("ошибка конфигурации: {err}"),
         ));
     }
-    let result = match transport {
-        Some(custom) => Session::with_transport(&cfg.base_url, timeouts, Arc::clone(custom)),
-        None => Session::new_with_proxy(&cfg.base_url, timeouts, cfg.proxy.as_deref()),
-    };
+    let result =
+        match transport {
+            Some(custom) => Session::with_transport(&cfg.base_url, timeouts, Arc::clone(custom)),
+            None => Session::new_with_proxy(&cfg.base_url, timeouts, cfg.proxy.as_deref()).map(
+                |session| match crate::session::default_cookie_file() {
+                    Some(path) => session.with_cookie_file(path),
+                    None => session,
+                },
+            ),
+        };
     result.map_err(|error| {
         PipeError::from_detail(
             format!("ошибка конфигурации: {error}"),

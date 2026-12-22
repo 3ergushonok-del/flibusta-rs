@@ -187,7 +187,12 @@ pub async fn run_doctor_with(
     // маршрут. Ошибки классифицируются строго по типизированным кодам.
     let session = match params.transport.clone() {
         Some(custom) => Session::with_transport(&cfg.base_url, DOCTOR_TIMEOUTS, custom),
-        None => Session::new_with_proxy(&cfg.base_url, DOCTOR_TIMEOUTS, cfg.proxy.as_deref()),
+        None => Session::new_with_proxy(&cfg.base_url, DOCTOR_TIMEOUTS, cfg.proxy.as_deref()).map(
+            |session| match crate::session::default_cookie_file() {
+                Some(path) => session.with_cookie_file(path),
+                None => session,
+            },
+        ),
     };
     let mut network_ok = false;
     let session = match session {
