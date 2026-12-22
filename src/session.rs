@@ -173,6 +173,9 @@ impl Session {
         let mut builder = Client::builder()
             .cookie_provider(Arc::clone(&jar))
             .user_agent(UA)
+            // Flibusta's login endpoint intermittently returns 500/503 on
+            // HTTP/2; curl's HTTP/1.1 flow is the one that stays reliable.
+            .http1_only()
             .connect_timeout(timeouts.connect)
             .read_timeout(timeouts.read)
             .timeout(timeouts.per_book)
@@ -400,26 +403,29 @@ impl Session {
                     return Err(error.clone());
                 }
                 // Кеш протух: Cloudflare/транзиент могли отпустить — пробуем снова,
-                // но не бесконечно: внутри refresh не более трёх попыток логина.
+                // но не бесконечно: внутри refresh не более шести попыток логина.
                 *last_error = None;
             }
         }
 
-        for attempt in 0..3 {
+        // Flibusta's login endpoint can return 500/503 for minutes at a time.
+        // One session is shared by the whole batch, so spend a couple of
+        // minutes retrying here instead of forcing per-book fallback loops.
+        for attempt in 0..6 {
             match self.login_once(creds).await {
                 Ok(()) => {
                     *self.refresh_error.lock().unwrap_or_else(|e| e.into_inner()) = None;
                     self.generation.fetch_add(1, Ordering::Release);
                     return Ok(());
                 }
-                Err(error) if attempt < 2 && retryable_login_error(&error) => {
+                Err(error) if attempt < 5 && retryable_login_error(&error) => {
                     let retry_after = match &error {
                         SessionError::RateLimited { retry_after } => *retry_after,
                         _ => None,
                     };
                     let base = retry_after
                         .map(|d| d.min(MAX_RETRY_AFTER))
-                        .unwrap_or_else(|| Duration::from_secs(2 + attempt * 3));
+                        .unwrap_or_else(|| Duration::from_secs(5 + attempt * 10));
                     tokio::time::sleep(jittered_delay(base, delay_entropy(attempt as u32))).await;
                 }
                 Err(error) => {
